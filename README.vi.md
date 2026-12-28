@@ -1,3 +1,23 @@
+# DSK RC25 · NVIDIA graphics on Intel macOS
+
+**[下载安装包 / Release](https://github.com/dsk320/nvidia-macos-driver-nvk/releases/tag/v3.4.1-dsk-rc25)　[安装 / Install](rc25/INSTALL.md)　[恢复 / Recovery](rc25/RECOVERY.md)　[编译 / Build](rc25/BUILD.md)　[验证 / Tests](rc25/TESTS.md)**
+
+这是 dsk320 基于 HighDelay 3.4.1-nvk 和 NullMoth 整理的非商业研究预览版。实测环境为 ThinkStation P360、RTX 3080、Intel macOS 15.8.4（24H326）。安装包仅接受该系统构建号。请先准备恢复介质和可用的旧版驱动。可能黑屏或无法启动。
+
+| 想了解什么 | 从这里开始 |
+| --- | --- |
+| RC25 做了哪些改动 | [逐版历史与贡献者](rc25/HISTORY.md) · [1,111 个原始输入校验值](rc25/RC25-SOURCE.sha256) |
+| 能否直接安装 | [安装条件和风险](rc25/INSTALL.md) · 无需旧版 RC，首次获取 NVIDIA 固件可能需要联网 |
+| 如何检查发布内容 | [内核构建](rc25/KERNEL.md) · [NVK、OpenGL 与视频](rc25/libs/README.md) · [许可与来源](rc25/DISTRIBUTION.md) |
+| 还有哪些问题 | [实测边界](rc25/TESTS.md) · [研究记录](https://github.com/dsk320/Hackintosh-Research/tree/main/macOS-NVIDIA-GPU-Lab) |
+
+**Community research prerelease.** This branch keeps the cumulative P360 changes through RC25. It covers GPU resource lifetime, compiler and texture fixes, the framebuffer, video and presentation. A constrained single-surface path can notify after successful GPU completion before unrelated cleanup. Large image previews can still stutter. Sleep and boot reliability remain open questions.
+
+The standalone installer requires **Intel macOS 15.8.4 build 24H326**. It uses ad hoc signatures. An earlier RC is optional. Keep a known-good full package and recovery media. Installation can leave the desktop inaccessible. Read [the guide](rc25/INSTALL.md) before running any command. See [history and credits](rc25/HISTORY.md) and [distribution terms](rc25/DISTRIBUTION.md). Prepared with OpenAI Codex assistance.
+
+<details>
+<summary>上游原版参考文档 · Original upstream reference for other builds</summary>
+
 <a id="nullmoth-nvidia-driver-for-macos--nvk-fork"></a>
 # NullMoth NVIDIA Driver for macOS — NVK fork
 
@@ -219,3 +239,5 @@ thay đổi. [Hướng dẫn dựng và đóng gói Zink](docs/ZINK-OPENGL.md#bu
 
 Mã driver: [PolyForm Noncommercial](LICENSE); trình dịch: [LGPL-3.0](translator/LICENSE);
 Mesa/NVK/Zink: MIT; firmware mang giấy phép của NVIDIA. Xem [NOTICE](NOTICE).
+
+</details>

@@ -18,3 +18,6 @@ nvk/hwrt/cache-key.patch text eol=lf whitespace=-blank-at-eol
 nvk/nvk-spill-heap-accounting.patch text eol=lf whitespace=-blank-at-eol
 nvk/hwrt/gb205-single.patch text eol=lf whitespace=-blank-at-eol
 nvk/hwrt/rtas-*.patch text eol=lf whitespace=-blank-at-eol
+
+rc25/installer.patch text eol=lf whitespace=-blank-at-eol
+nvk/nvk-*.patch text eol=lf whitespace=-blank-at-eol

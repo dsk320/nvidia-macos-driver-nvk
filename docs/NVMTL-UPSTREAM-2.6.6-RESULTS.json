@@ -289,6 +289,6 @@
     "Full translator suite and kernel link checks not repeated: corresponding sources/binaries reused unchanged from the verified 2.6.6 release.",
     "Microbenchmark timings are smoke-test output, not a new performance comparison."
   ],
-  "logs_directory": "/Volumes/App/nvmtl-upstream-20261102/validation",
-  "package_directory": "/Users/dino/Downloads/nvmtl-upstream-test-20261102"
+  "logs_directory": "local path omitted",
+  "package_directory": "local path omitted"
 }

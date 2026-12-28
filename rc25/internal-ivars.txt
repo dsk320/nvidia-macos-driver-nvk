@@ -1,0 +1,7 @@
+_OBJC_IVAR_$_NVMTLComputeCommandEncoder._surfaceSlot
+_OBJC_IVAR_$_NVMTLComputePipelineState._surfaceReadsReady
+_OBJC_IVAR_$_NVMTLComputeCommandEncoder._surfaceIndirectWrite
+_OBJC_IVAR_$_NVMTLComputeCommandEncoder._surfaceCount
+_OBJC_IVAR_$_NVMTLBuffer._hostAlias
+_OBJC_IVAR_$_NVMTLComputePipelineState._surfaceReads
+_OBJC_IVAR_$_NVMTLComputeCommandEncoder._boundSurface

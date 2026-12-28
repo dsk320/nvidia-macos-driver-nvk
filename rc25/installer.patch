@@ -1,0 +1,133 @@
+--- a/Install.command
++++ b/Install.command
+@@ -2,4 +2,8 @@
+ set -euo pipefail
+ HERE=$(cd "$(dirname "$0")" && pwd)
++/bin/bash "$HERE/Preflight.command"
++printf '%s\n' '安装实验版显卡驱动并重建辅助内核集合，存在启动失败风险。' 'Install the experimental driver and rebuild the auxiliary kernel collection. Boot failure is possible.' '输入 INSTALL 确认，其他输入取消。Type INSTALL to confirm.'
++IFS= read -r answer || exit 1
++[[ $answer == INSTALL ]] || { echo '已取消。Cancelled.'; exit 1; }
+ LANG_ARGS=()
+ case "${NULLMOTH_LANG:-}" in
+--- a/Uninstall.command
++++ b/Uninstall.command
+@@ -2,4 +2,7 @@
+ set -euo pipefail
+ HERE=$(cd "$(dirname "$0")" && pwd)
++printf '%s\n' '卸载整套 NVIDIA 显卡驱动。此操作不会自动装回旧版。' 'Remove the entire NVIDIA driver. Reinstall a previous release separately.' '输入 REMOVE 确认，其他输入取消。Type REMOVE to confirm.'
++IFS= read -r answer || exit 1
++[[ $answer == REMOVE ]] || { echo '已取消。Cancelled.'; exit 1; }
+ if [ "$(id -u)" -eq 0 ]; then
+   exec /bin/bash "$HERE/uninstall.sh"
+--- a/install.sh
++++ b/install.sh
+@@ -3,4 +3,5 @@
+ # runs as root: tools resolve through a fixed PATH, never one the caller exported
+ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
++[[ $(uname -m) == x86_64 && $(sysctl -n hw.optional.arm64 2>/dev/null || echo 0) != 1 && $(sw_vers -buildVersion) == 24H326 ]] || { echo 'RC25 requires Intel macOS build 24H326.' >&2; exit 2; }
+ HERE=$(cd "$(dirname "$0")" && pwd)
+ INTEL_PANEL_CHOICE=ask
+@@ -10,5 +11,5 @@
+ DLSS_CHOICE=ask
+ LOCAL_AI_CHOICE=ask
+-WEBKIT_CHOICE=ask
++WEBKIT_CHOICE=manual
+ EFI_TARGET=""
+ [ "${NULLMOTH_DLSS:-0}" != 1 ] || DLSS_CHOICE=yes
+@@ -43,4 +44,5 @@
+   esac
+ done
++[[ $WEBKIT_CHOICE != auto && -z $EFI_TARGET ]] || { echo 'RC25 leaves EFI setup to the operator.' >&2; exit 2; }
+ valid_lang() { case "${1:-}" in en|zh|vi) return 0;; *) return 1;; esac; }
+ choose_language() {
+@@ -314,4 +316,11 @@
+   || die "$(msg NO_SUMS_COMPLETE)"
+ bash "$HERE/sums_complete.sh" "$HERE" || die "$(msg SUMS_INCOMPLETE)"
++for rc25_file in fw_fetch.sh preserve-wine.sh dlss/nm_unzstd; do
++  [ -f "$HERE/$rc25_file" ] && [ ! -L "$HERE/$rc25_file" ] || die "RC25 requires a regular $rc25_file"
++done
++[ "$(find "$HERE" -type l | wc -l | tr -d ' ')" = 2 ] &&
++  [ "$(readlink "$HERE/Library/GPUBundles/nvmtl/libvulkan.dylib")" = libvulkan.1.dylib ] &&
++  [ "$(readlink "$HERE/Library/GPUBundles/nvmtl/libvulkan.1.dylib")" = libvulkan.1.4.362.dylib ] || die "Unexpected RC25 symlink"
++
+ for target in 15 26; do
+   [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/MacOS/NVAccel" ] && \
+@@ -648,4 +657,7 @@
+ fi
+ 
++/bin/bash "$HERE/preserve-wine.sh" "$GB/nvmtl/wine" "$STAGE/rc25-wine" || die "Unrecognized Wine runtime. Retain the old installation."
++FWSRC="$STAGE/rc25-fw"
++/bin/bash "$HERE/fw_fetch.sh" --dest "$FWSRC" ${NULLMOTH_FW_RUN:+--run "$NULLMOTH_FW_RUN"} || die "Matching NVIDIA firmware is required."
+ BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "$(msg BACKUP_DIR_FAILED)"
+ [ "${CHECK:-0}" = 1 ] || printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "$(msg GUARD_BACKUP_UNRECORDED)"
+@@ -727,4 +739,5 @@
+       -e '^NVMTL_SANDBOX_NVDEC=[[:blank:]A-Za-z0-9.,_-]{0,64}$' > "$T/my-conf" || : > "$T/my-conf"
+ for b in NVMTLDriver.bundle nvmtl ${GLD_BUNDLE:+"$GLD_BUNDLE"}; do rm -rf "$GB/$b" && ditto "$HERE/Library/GPUBundles/$b" "$GB/$b" || die "$(msg COPY_RESTORE "$b" "$BK")"; done
++[ ! -d "$STAGE/rc25-wine" ] || ditto "$STAGE/rc25-wine" "$GB/nvmtl/wine" || die "Cannot restore verified Wine runtime"
+ # Packages up to 3.0.5-nvk installed NVIDIAShared.bundle, which held NVIDIA's closed compiler libraries. This package
+ # does not carry it (the plugin used it only with the NVMTL_VENDOR_COMPILER developer switch); the backup above keeps the
+@@ -742,30 +755,10 @@
+ fi
+ cp "$HERE/Library/GPUBundles/nvmtl-allow.txt" "$GB/" || die "$(msg COPY_ALLOW_LIST_FAILED)"
+-ditto "$HERE/Users/Shared/nvfw" "$FW" || die "$(msg COPY_FIRMWARE_FAILED)"
++ditto "$FWSRC" "$FW" || die "$(msg COPY_FIRMWARE_FAILED)"
+ chown -R root:wheel "$FW" && chmod -R go-w,a+rX "$FW" || die "$(msg FW_PERMS_FAILED)"
+ # nothing reads the old location any more; leaving it behind leaves a writable folder with our name on it
+ rm -rf "$FWOLD" 2>/dev/null || true
+ for k in $KEXTS; do chown -R root:wheel "$EXT/$k.kext" && chmod -R 755 "$EXT/$k.kext" || die "$(msg KEXT_PERMS_FAILED "$k")"; done
+-# An update replaces kexts the user already allowed. macOS keeps that approval per bundle (kext_policy; these kexts have
+-# no team) and the code hash of the copy it last loaded from each path (kext_load_history_v3). For a kext the user
+-# already allowed at this path, record the new hash, so the record matches what the next start loads. A kext never
+-# allowed is left to macOS. The database is SIP-protected; the driver's SIP setting (0x0A43) allows root to write it.
+-# Measured on an update (Core Ultra 5 225F, macOS 26): while this script replaces the loaded kexts macOS shows a
+-# "kext upgrade" notice, but the first restart loads the new kexts from the collection built below (kernelmanagerd:
+-# every one "approved", 0 filtered), so an update needs one restart. ALLOWED counts the kexts macOS already allows.
+-KPDB=/var/db/SystemPolicyConfiguration/KextPolicy; ALLOWED=0
+-if [ -f "$KPDB" ] && [ -x /usr/bin/sqlite3 ]; then
+-  for k in $KEXTS; do
+-    id=$(primary_bundle_id "$k"); p="$EXT/$k.kext"
+-    printf '%s' "$id" | grep -Eq '^[A-Za-z0-9.]+$' || continue
+-    [ "$(/usr/bin/sqlite3 "$KPDB" "select allowed from kext_policy where ifnull(team_id,'')='' and bundle_id='$id'" 2>/dev/null)" = 1 ] || continue
+-    ALLOWED=$((ALLOWED + 1))
+-    # only NVRM is signed in the package; macOS records the unsigned ones' hashes itself
+-    ch=$(codesign -dvvv "$p" 2>&1 | awk -F= '/^CDHash=/{print $2; exit}')
+-    printf '%s' "$ch" | grep -Eq '^[0-9a-f]{40}$' || continue
+-    /usr/bin/sqlite3 "$KPDB" "update kext_load_history_v3 set cdhash='$ch' where path='$p' and bundle_id='$id' and ifnull(team_id,'')=''" 2>/dev/null \
+-      || echo "   note: $(msg NOTE_APPROVAL_READONLY "$k")"
+-  done
+-fi
++ALLOWED=0
+ chown -R root:wheel ${GLD_BUNDLE:+"$GB/$GLD_BUNDLE"} "$GB/NVMTLDriver.bundle" "$GB/nvmtl" "$GB/nvmtl-allow.txt" || die "$(msg BUNDLE_PERMS_FAILED)"
+ # WindowServer runs as _windowserver and must read the bundles and the allow list. WAS: cp under the app's privileged
+--- a/uninstall.sh
++++ b/uninstall.sh
+@@ -46,4 +46,6 @@
+   for k in $KEXTS; do [ ! -e "$RB/$k.kext" ] || ditto "$RB/$k.kext" "$EXT/$k.kext" || failed=1; done
+   for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl NVKZinkGLDriver.bundle nvmtl-allow.txt; do [ ! -e "$RB/$b" ] || ditto "$RB/$b" "$GB/$b" || failed=1; done
++  [ ! -e "$RB/licenses" ] || ditto "$RB/licenses" /Library/NullMoth/licenses || failed=1
++  [ ! -e "$RB/dlss" ] || ditto "$RB/dlss" /Library/NullMoth/dlss || failed=1
+   [ ! -e "$RB/kexts" ] || ditto "$RB/kexts" /Library/NullMoth/kexts || failed=1
+   [ ! -d "$RB/firmware-new" ] || ditto "$RB/firmware-new" /Library/NullMoth/nvfw || failed=1
+@@ -233,5 +235,5 @@
+ [ ! -d /Library/NullMoth/nvfw ] || ditto /Library/NullMoth/nvfw "$RB/firmware-new" || die "cannot back up firmware"
+ [ ! -d /Users/Shared/nvfw ] || ditto /Users/Shared/nvfw "$RB/firmware-old" || die "cannot back up legacy firmware"
+-for f in "$AUDIO_MARKER" /Library/NullMoth/kexts /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist "$KC"; do
++for f in "$AUDIO_MARKER" /Library/NullMoth/kexts /Library/NullMoth/licenses /Library/NullMoth/dlss /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist "$KC"; do
+   [ ! -e "$f" ] || cp -Rp "$f" "$RB/" || die "cannot back up the removal state"
+ done
+--- a/fw_fetch.sh
++++ b/fw_fetch.sh
+@@ -65,6 +65,5 @@
+   echo "   To supply it by hand: download $URL_RUN on any computer" >&2
+   echo "   (SHA-256 $SHA_RUN), put it in this Mac's Downloads folder, on a USB stick," >&2
+-  echo "   or next to this installer as NVIDIA-Linux-x86_64-$VER.run, and run the installer again." >&2
+-  echo "   The 1401 stick already carries it in its NullMoth folder. Nothing on this Mac was changed." >&2
++  echo "   or on the Desktop as NVIDIA-Linux-x86_64-$VER.run, and run the installer again." >&2
+   rm -rf "$DEST/nvidia" 2>/dev/null
+   exit 1
+@@ -83,4 +82,5 @@
+ if [ "$have_all" = 1 ]; then
+   for m in $FW_MEMBERS; do f=${m##*/}; cp "$INSTALLED/nvidia/$VER/$f" "$OUT/$f" || fail "cannot copy $f"; done
++  for m in $FW_MEMBERS; do f=${m##*/}; [ -f "$OUT/$f" ] && [ ! -L "$OUT/$f" ] && [ "$(sha_of "$OUT/$f")" = "$(fw_sha "$f")" ] || fail "copied firmware differs"; done
+   echo "   ok  the installed firmware already matches NVIDIA's $VER files"
+   echo "FW_OK $DEST"; exit 0
