@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
+contract = (root / 'plugin/NVMTLDevice_contract.m').read_text()
+extent_start = contract.index('static size_t nvmtl_readable_extent(')
+extent = contract[extent_start:contract.index('\n}', extent_start) + 2]
 events = (root / 'plugin/NVMTLEventSync.m').read_text()
 start = events.index('static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(')
 prepare_start = events.index('static uint32_t nvmtl_submission_readonly_slots(', start)
@@ -15,6 +18,8 @@ prepare = events[prepare_start:events.index('- (BOOL)nvmtlSubmitAhead', prepare_
 ahead = events[events.index('- (BOOL)nvmtlSubmitAhead'):events.index('static void nvmtl_gsub_ahead_pass1(void);')]
 advance = events[events.index('- (BOOL)nvmtlAdvancePart'):events.index('- (void)nvmtlSubmitWithEvents')]
 ws = events[events.index('static const void *const nvmtl_ws_marks_key'):events.index('static void nvmtl_surface_finish_writes(')]
+fence_start = events.index('typedef struct { BOOL handled, published; } NVMTLFencePublication;')
+ws += events[fence_start:events.index('@implementation NVMTLCommandBuffer (EventSubmission)', fence_start)]
 writers = events[events.index('@interface NVMTLPendingSurfaceWrite'):events.index('static BOOL nvmtl_surface_pending_write(')]
 register = events[events.index('static void nvmtl_surface_register_writes('):events.index('// A source edge is recorded')]
 present_copy = events[events.index('static BOOL nvmtl_present_copy_policy('):events.index('- (void)nvmtlSealPartWithSignal')]
@@ -37,9 +42,10 @@ fixture = r'''
 #include <string.h>
 #include <os/lock.h>
 #include "nvmtl_shared_wc.h"
+#include "nvmtl_host_range.h"
 typedef struct { void *map; size_t size; void *buf; } Buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
+    void *_hostPtr, *_hostAlias; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; int _deferReadback; void *_swc; BOOL _texSeen;
     MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
@@ -222,9 +228,11 @@ static BOOL surfaceCopyable=YES;
     return [self nvmtlSurfaceOutDirtied:dirtied];
 }
 @end
+@interface TestQueue : NSObject { @public NSMutableArray *_reservations; } @end
+@implementation TestQueue @end
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _gpuUsesUncertain; NSError *_cbError;
-    NVMTLTexture *_present; unsigned _nPresent, _nEnc, _nEnd; NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
+    NVMTLTexture *_present; unsigned _nPresent, _nEnc, _nEnd; NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; TestQueue *_queue; id _reservation;
 }
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;
@@ -234,6 +242,9 @@ static BOOL surfaceCopyable=YES;
 @end
 static _Atomic unsigned long long gsub_inflight, gsub_peak, gsub_ahead, gEvFold, gEvFoldEmpty, gSkipEmpty;
 static NSMutableArray *nvmtl_quarantined_parts;
+static NSMutableArray<NVMTLCommandBuffer *> *nvmtl_pending_buffers;
+static BOOL nvmtl_sim_submitting;
+static BOOL nvmtl_ws_is_windowserver(void) { return wsKernelWaits; }
 static unsigned begins, waits, finishes, scheduled;
 static int submitResult; static BOOL allocationFails;
 static BOOL deviceRemoved;
@@ -338,6 +349,10 @@ static void nvmtl_ahead_kick(void) {}
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
     finishes++; nvmtl_vk_inflight_free(part->inflight); part->inflight=NULL;
     atomic_fetch_sub(&gsub_inflight,1); return submitResult;
+}
+static int nvmtl_gsub_finish_notifying(NVMTLSubmissionPart *part, dispatch_block_t ready) {
+    if (ready && !submitResult) ready();
+    return nvmtl_gsub_finish(part);
 }
 @interface TestEvent : NSObject { @public unsigned char *cpu; unsigned char expected; unsigned signals; }
 - (void)setSignaledValue:(uint64_t)value;
@@ -553,7 +568,7 @@ int main(void) { @autoreleasepool {
         assert(!nvmtl_present_copy_policy("1",NULL) && !nvmtl_present_copy_policy(NULL,NULL));
         NSDictionary *plain=@{(id)kIOSurfaceWidth:@16,(id)kIOSurfaceHeight:@16,(id)kIOSurfaceBytesPerElement:@4};
         IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)plain), rival=IOSurfaceCreate((__bridge CFDictionaryRef)plain);
-        NSObject *queue=[NSObject new], *otherQueue=[NSObject new];
+        TestQueue *queue=[TestQueue new], *otherQueue=[TestQueue new];
         NVMTLTexture *drawable=tex(surface,41,YES); drawable->_surfaceLinear.img=(void *)1; drawable->_i.w=16; drawable->_i.h=16;
         NVMTLCommandBuffer *(^eligible)(NVMTLTexture *)=^NVMTLCommandBuffer *(NVMTLTexture *t) {
             NVMTLCommandBuffer *c=[NVMTLCommandBuffer new]; c->_queue=queue; c->_present=t; c->_nPresent=1; c->_nEnc=1; c->_nEnd=1;
@@ -630,6 +645,7 @@ int main(void) { @autoreleasepool {
                 "newest at commit");
 } }
 """
+fixture += '\n' + extent + '\n'
 with tempfile.TemporaryDirectory() as directory:
     path = pathlib.Path(directory)
     (path / 'test.m').write_text(fixture + helper + sync + checks)

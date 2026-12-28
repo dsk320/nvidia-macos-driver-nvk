@@ -43,7 +43,18 @@ struct IODetailedTimingInformationV2 { unsigned horizontalScaled, verticalScaled
 struct NvKmsKapiDisplayMode { int x; };
 static const IODisplayModeID kModeId = 1;
 static void nvu_zero(void *p, size_t n) { memset(p, 0, n); }
+// test_fb_bounded_gate.py covers retries. Inject the gate result here to test
+// setDisplayMode() admission, including failure before a depth transition.
+static constexpr unsigned kModeChangeGateMs = 2000;
+static constexpr IOReturn kIOReturnTimeout = 5;
+struct NVRMBoundedGate {
+    explicit NVRMBoundedGate(unsigned ms) { assert(ms == kModeChangeGateMs); }
+    template<class Head> IOReturn acquire(Head currentHead) { return currentHead(); }
+};
 struct FB {
+    IOReturn gateResult = kIOReturnSuccess;
+    const IOReturn &primaryGate() const { return gateResult; }
+    int fStopping = 0;
     unsigned fIndex = 0, fBootW = 2560, fBootH = 1440, fBootPitch = 10240, fW = 2560, fH = 1440, fPitch = 10240, fPitchAlign = 256;
     bool fSdrRgbLimited = false;
     bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false;
@@ -55,8 +66,11 @@ struct FB {
     int dtIndex(int m) const { return m == 7 ? 0 : -1; } bool dtIsCurrent(const IODetailedTimingInformationV2 &) const { return true; }
     bool edidModeFor(const IODetailedTimingInformationV2 *, NvKmsKapiDisplayMode *) { return true; } void dtToKapi(const IODetailedTimingInformationV2 *, NvKmsKapiDisplayMode *) {}
     void dtSurfaceSize(const IODetailedTimingInformationV2 *, NvU32 *w, NvU32 *h) { *w = 2560; *h = 1440; }
-    IOReturn switchMode(IODisplayModeID id, const NvKmsKapiDisplayMode &, NvU32, NvU32, UInt32, bool = false, bool testOnly = false, IOIndex depth = 0)
+    IOReturn switchMode(IODisplayModeID id, const NvKmsKapiDisplayMode &, NvU32, NvU32, UInt32, bool = false, bool testOnly = false, IOIndex depth = 0,
+                        const IODetailedTimingInformationV2 *timing = nullptr)
     {
+        if (id == kModeId) assert(!timing);
+        else assert(timing && timing != &fDT[0] && !memcmp(timing, &fDT[0], sizeof(*timing)));
 ADMISSION        switches++; if (refuse) return kIOReturnUnsupportedMode; fCurId = id; fModeDepth = depth; return kIOReturnSuccess; }
 MAXDEPTH
     IOReturn getPixelInformation(IODisplayModeID, IOIndex, IOPixelAperture, IOPixelInformation *);
@@ -67,6 +81,10 @@ METHODS
 int main()
 {
     IOPixelInformation p; IODisplayModeID m; IOIndex d;
+    { FB f; f.gateResult = kIOReturnTimeout;
+      assert(f.setDisplayMode(7, 1) == kIOReturnTimeout && !f.switches && !f.fModeDepth);
+      f.gateResult = kIOReturnSuccess; f.fStopping = 1;
+      assert(f.setDisplayMode(7, 1) == kIOReturnNotReady && !f.switches && !f.fModeDepth); }
     { FB f; f.fStandby = true; assert(f.setDisplayMode(7, 1) == kIOReturnOffline && !f.switches); }
     { FB f; f.fDT[0] = {0, 0, 2560, 1440, 1, 0, 0, 7};
       assert(!f.getPixelInformation(7, 0, 0, &p) && p.bitsPerComponent == 8 && !strcmp(p.pixelFormat, IO32BitDirectPixels) && p.componentMasks[0] == 0xff0000);

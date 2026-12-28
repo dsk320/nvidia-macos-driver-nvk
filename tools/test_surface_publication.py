@@ -36,7 +36,7 @@ assert 'submit_seq"' in trace_publish
 assert 'nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)' in events
 assert 'nvmtl_frame_trace_submit(self, _nextPart, part->commands.fx_seq)' in events
 
-start = source.index('static id nvmtl_surface_sync(')
+start = source.index('static inline id nvmtl_surface_monitor_key(')
 end = source.index('- (NSUInteger)width ', start)
 methods = source[start:end]
 fixture = r'''
@@ -151,7 +151,7 @@ static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOO
 }
 // The publication tests use a CPU-backed 1x1 BGRA surface. Stub only the
 // newer upload protocol, keeping the synchronous path and all four checks.
-enum { MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81,
+enum { MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81, MTLPixelFormatRGBA16Float=115,
        MTLTextureUsageShaderRead=1, NVMTL_SURFACE_UPLOAD_QUEUED=0,
        NVMTL_SURFACE_UPLOAD_FALLBACK=1 };
 typedef Image nvk_image;

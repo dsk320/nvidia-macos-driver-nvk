@@ -65,8 +65,18 @@ assert fblog_outside_members(fb.replace('void NVRMNVDAFramebuffer::wakeRetry()',
 # the EDID may arrive after the first publish: the range is published again then, since the HDR offer needs fHdrCapable
 take = fb[fb.index('void NVRMNVDAFramebuffer::takeEdid('):]
 assert 'if (fTimingCapsPublished) publishTimingCaps();' in take[:take.index('\n}\n')], 'takeEdid must republish the timing range'
-for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_l10r_to_x2b10g10r10(sp[x])', 'nv_iop_bgra_to_x2b10g10r10(sp[x])']:
-    assert need in acc, 'missing in NVAccel: ' + need
+# Check both the transaction's dispatch and the odd pixel in each paired
+# converter. test_iop_10bit.c compares the pairs to the scalar references.
+start = acc.index('IOReturn NVDisplayPipe::performTransaction(')
+txn = re.sub(r'//[^\n]*', '', acc[start:acc.index('\n}\n', start)])
+assert 'const bool dst30 = !intelFrame.active() && (q.flags & NVRM_VRAM_SCANOUT_30BIT);' in txn
+assert re.search(r'if \(dst30\) \{\s*nv_iop_convert_row30\(dp, sp, w, from10 \? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA\);', txn)
+pixel = (root / 'kexts/NVRM/accel/nv_iop_pixel.h').read_text()
+start = pixel.index('static inline void nv_iop_convert_row30(')
+row = pixel[start:pixel.index('\n}\n', start)]
+l10r, bgra = row.split('if (srcFmt == NV_IOP_FMT_L10R) {')[1].split('} else {')
+for arm, fmt in [(l10r, 'l10r'), (bgra, 'bgra')]:
+    assert f'if (px & 1u) dp[px - 1] = nv_iop_{fmt}_to_x2b10g10r10(sp[px - 1]);' in arm
 for a in ['NVRMFB', 'NVRM']:
     assert 'NVRM_VRAM_SCANOUT_30BIT 0x1u' in (root / f'kexts/{a}/nvrm_vram_abi.h').read_text(), a
 assert filecmp.cmp(root / 'kexts/NVRMFB/nvrm_vram_abi.h', root / 'kexts/NVRM/nvrm_vram_abi.h', shallow=False)

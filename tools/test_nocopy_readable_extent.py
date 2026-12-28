@@ -66,7 +66,10 @@ owned_gate = nocopy[nocopy.rindex("if (sm == MTLStorageModeManaged", 0, owned):o
 assert "readable == (size_t)a1" in owned_gate, "owned staging diffs the caller's whole length"
 fallback = nocopy[nocopy.index("could neither import nor allocate"):]
 assert "memcpy(b->_b.map, a0, a1)" not in fallback
-assert "if (readable) memcpy(b->_b.map, a0, readable);" in fallback
+assert "const BOOL writable = readable == (size_t)a1 && nvmtl_host_writable(a0, NULL, a1) == a1;" in nocopy
+assert "if (writable) b->_hostAlias = nvmtl_host_keep(a0, a1);" in fallback
+assert re.findall(r"memcpy\(b->_b.map, [^;]+;", fallback) == ["memcpy(b->_b.map, b->_hostAlias ?: a0, readable);"]
+assert "if (readable) memcpy(b->_b.map, b->_hostAlias ?: a0, readable);" in fallback
 assert "memset((uint8_t *)b->_b.map + readable, 0, (size_t)a1 - readable);" in fallback
 assert "b->_hostPtr = a0; b->_hostLen = readable;" in fallback
 assert "user(p, n)" in fallback and "const NSUInteger n = a1;" in fallback, "the deallocator must get the caller's length"
