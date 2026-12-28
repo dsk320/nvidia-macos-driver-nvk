@@ -3,7 +3,8 @@
 from test_support import FB, method, run
 
 methods = '\n'.join(method(FB, name) for name in [
-    'static bool nvrmPackCursor(', 'void NVRMNVDAFramebuffer::publishCursorGeometry(',
+    'static bool nvrmPackCursor(', 'void NVRMNVDAFramebuffer::mapCursorPointLocked(',
+    'bool NVRMNVDAFramebuffer::cursorPack(', 'void NVRMNVDAFramebuffer::publishCursorGeometry(',
     'IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(', 'IOReturn NVRMNVDAFramebuffer::setCursorState('])
 fixture = r'''
 #include <IOKit/graphics/IOGraphicsTypes.h>
@@ -17,6 +18,7 @@ fixture = r'''
 #include <thread>
 #include <initializer_list>
 #include "nvrm-rotation.h"
+#include "nvrmfb_cursor_scale.h"
 using NvU32=uint32_t;using IOInterruptState=int;using IOSimpleLock=std::mutex;
 enum {NV_KMS_FLIP_RESULT_SUCCESS=0};
 #define FBLOG(...) ((void)0)
@@ -28,6 +30,11 @@ static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l){l->loc
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l,IOInterruptState){l->unlock();}
 struct NVRMNVDAFramebuffer{
  IOSimpleLock mutex,*fCurStateLock=&mutex;void *fCurSurf=this,*fCursorCall=this;
+ UInt32 src[16]{}, *fCurSrc=src; UInt32 fCurSrcW=0,fCurSrcH=0; SInt32 fCurSrcHotX=0,fCurSrcHotY=0;
+ SInt64 fCurPointX=0,fCurPointY=0; bool fCurPointValid=false; NvU32 fRasterW=0,fRasterH=0;
+ bool cursorPack(NvU32,NvU32);void mapCursorPointLocked(SInt32&,SInt32&)const;
+ bool fModeSet=true, fDpyLost=false, fHidden=false, fSurActive=false;
+    bool surroundActive() const {return fSurActive;}
  UInt32 pixels[16]{};void *fCurKva=pixels;unsigned fCurDim=4;
  UInt32 fCurTransform=0,fCurMapTransform=0;NvU32 fW=1920,fH=1080,fCurRasterW=0,fCurRasterH=0,fCurDesktopW=0,fCurDesktopH=0;
  SInt32 fCurHotX=0,fCurHotY=0,fCurTurnedHotX=0,fCurTurnedHotY=0,fCurX=0,fCurY=0;
@@ -66,7 +73,7 @@ int main(){
    assert(f.fCurX==(SInt32)px-f.fCurTurnedHotX&&f.fCurY==(SInt32)py-f.fCurTurnedHotY);++cases;
   }
   assert(f.setCursorState(INT32_MAX,INT32_MIN,true)==0); // sanitizer catches arithmetic overflow
-  if(transform){allocs=0;failAt=2;assert(f.setCursorImageLocked(nullptr)!=0&&!f.fCurHaveImage);failAt=0;}
+  if(transform){allocs=0;failAt=1;assert(f.setCursorImageLocked(nullptr)!=0&&!f.fCurHaveImage);failAt=0;}
  }
  // HiDPI logical coordinates scale to the physical raster without changing the desktop.
  NVRMNVDAFramebuffer hidpi;hidpi.fW=3840;hidpi.fH=2160;

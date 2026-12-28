@@ -157,6 +157,10 @@ static nv_q_ent nv_q[kNvQMax]; static int nv_q_head = 0, nv_q_n = 0; static NvU6
 static IOLock  *nv_q_lock = NULL;
 static NvU64    nv_q_checked = 0, nv_q_dirty = 0, nv_q_early = 0, nv_q_nova = 0;
 static NvU64    nv_q_min_early_ms = ~0ULL;
+static NvU64 nv_q_due_ns = 0, nv_q_front_bytes = 0, nv_q_snap_total = 0;
+static int64_t nv_q_queued_bytes = 0, nv_q_snapshot_bytes = 0;
+static int64_t nv_q_trimmed_bytes = 0, nv_q_skipped_snap_bytes = 0;
+static int64_t nv_q_mapped_pages = 0;
 static const char *nv_q_selftest = "not run";
 
 static inline bool nv_q_sampled(NvU64 off, NvU64 bytes) { return bytes <= kNvQWhole || (off & 0x3ff) < 64; }
@@ -203,6 +207,11 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_wired_pages, CTLFLAG_RD, &nv_sys_wired_pa
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_peak_pages, CTLFLAG_RD, &nv_sys_peak_pages, "NVRM peak wired system-memory pages");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_cap_pages, CTLFLAG_RD, &nv_sys_cap_pages_val, "NVRM wired system-memory cap in pages");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_refused, CTLFLAG_RD, &nv_sys_refused_n, "NVRM system-memory allocations refused by wired cap");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_quarantine_bytes, CTLFLAG_RD, &nv_q_queued_bytes, "NVRM bytes queued in quarantine, included in wired pages");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_snapshot_bytes, CTLFLAG_RD, &nv_q_snapshot_bytes, "NVRM queued quarantine snapshot bytes, separate from wired pages");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_trimmed_bytes, CTLFLAG_RD, &nv_q_trimmed_bytes, "NVRM bytes dequeued after quarantine expiry on allocation, cumulative");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_skipped_snap_bytes, CTLFLAG_RD, &nv_q_skipped_snap_bytes, "NVRM snapshot bytes skipped for oversize entries, cumulative");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_mapped_pages, CTLFLAG_RD, &nv_q_mapped_pages, "NVRM pages held after completion by detected mappings");
 static void nv_sys_unreserve(NvU64 pages)
 {
     if (!pages) return;
@@ -241,6 +250,7 @@ static bool nv_q_retain_check(nv_xnu_alloc *a)
     if (over) nv_q_retain_over++;
     if (nv_q_retain_n < 8) { nv_q_retain_ring[nv_q_retain_n] = hit; nv_q_retain_pm[nv_q_retain_n] = pm; }
     nv_q_retain_n++; nv_q_retained++; nv_q_retained_pages += npg;
+    __atomic_store_n(&nv_q_mapped_pages, (int64_t)nv_q_retained_pages, __ATOMIC_RELAXED);
     if (nv_q_lock) { nv_q_retain_append(a); IOLockUnlock(nv_q_lock); }
     else nv_q_retain_untracked++;
     if (over && nv_q_retain_over < 8)
@@ -268,6 +278,7 @@ static void nv_q_reap_retained(void)
         }
         IOLockLock(nv_q_lock);
         nv_q_retained--; nv_q_retained_pages -= nv_q_allocation_pages(a); nv_q_retain_released++;
+        __atomic_store_n(&nv_q_mapped_pages, (int64_t)nv_q_retained_pages, __ATOMIC_RELAXED);
         IOLockUnlock(nv_q_lock);
         const NvU64 pages = a->page_count;
         a->md->release(); if (a->ptes) kern_os_free(a->ptes); kern_os_free(a);
@@ -284,10 +295,32 @@ static void nv_q_release(nv_xnu_alloc *a)
 }
 static void nv_q_free_snap(NvU64 *snap, NvU64 n) { if (snap) IOFree(snap, (vm_size_t)(n * 8)); }
 
+static void nv_q_publish_locked(void)
+{
+    const nv_q_ent &e = nv_q[nv_q_head];
+    __atomic_store_n(&nv_q_queued_bytes, (int64_t)nv_q_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&nv_q_snapshot_bytes, (int64_t)nv_q_snap_total, __ATOMIC_RELAXED);
+    __atomic_store_n(&nv_q_front_bytes, nv_q_n ? e.a->bytes : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&nv_q_due_ns, nv_q_n ? e.t_ns + kNvQHoldNs : 0, __ATOMIC_RELEASE);
+}
+
+static void nv_q_pop_locked(void)
+{
+    nv_q_ent &e = nv_q[nv_q_head];
+    nv_q_bytes -= e.a->bytes;
+    nv_q_snap_total -= e.nsnap * 8;
+    nv_q_head = (nv_q_head + 1) % kNvQMax;
+    nv_q_n--;
+}
+
 static void nv_q_put(nv_xnu_alloc *a)
 {
     if (!nv_q_lock || !a->va) { if (a->va == NULL) OSIncrementAtomic64((volatile SInt64 *)&nv_q_nova); nv_q_release(a); return; }
-    NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (a->bytes > kNvQMaxBytes) {
+        __atomic_add_fetch(&nv_q_skipped_snap_bytes, (int64_t)(nv_q_nsamples(a->bytes) * 8), __ATOMIC_RELAXED);
+        nv_q_release(a);
+        return;
+    }
     NvU64 phys0 = a->md->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
     NvU64 nsnap = nv_q_nsamples(a->bytes);
     NvU64 *snap = nsnap ? (NvU64 *)IOMalloc((vm_size_t)(nsnap * 8)) : NULL;
@@ -296,19 +329,22 @@ static void nv_q_put(nv_xnu_alloc *a)
     if (got != nsnap) { OSIncrementAtomic64((volatile SInt64 *)&nv_q_nova); nv_q_free_snap(snap, nsnap); nv_q_release(a); return; }
     nv_xnu_alloc *out[8]; NvU64 outT[8], outP[8], *outS[8], outN[8]; int nout = 0; bool early[8];
     IOLockLock(nv_q_lock);
+    NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
     while (nv_q_n && nout < 8) {
         nv_q_ent &e = nv_q[nv_q_head];
         bool due = now - e.t_ns >= kNvQHoldNs;
         bool full = nv_q_n >= kNvQMax || nv_q_bytes + a->bytes > kNvQMaxBytes;
         if (!due && !full) break;
         early[nout] = !due; out[nout] = e.a; outT[nout] = e.t_ns; outP[nout] = e.phys0; outS[nout] = e.snap; outN[nout] = e.nsnap; nout++;
-        nv_q_bytes -= e.a->bytes; nv_q_head = (nv_q_head + 1) % kNvQMax; nv_q_n--;
+        nv_q_pop_locked();
     }
     bool held = nv_q_n < kNvQMax && nv_q_bytes + a->bytes <= kNvQMaxBytes;
     if (held) {
         nv_q_ent &e = nv_q[(nv_q_head + nv_q_n) % kNvQMax];
         e.a = a; e.t_ns = now; e.phys0 = phys0; e.snap = snap; e.nsnap = nsnap; nv_q_n++; nv_q_bytes += a->bytes;
+        nv_q_snap_total += nsnap * 8;
     }
+    nv_q_publish_locked();
     IOLockUnlock(nv_q_lock);
     for (int i = 0; i < nout; i++) {
         nv_xnu_alloc *o = out[i];
@@ -329,23 +365,25 @@ static void nv_q_put(nv_xnu_alloc *a)
     }
 }
 
-static NvU64 nv_q_drain_for(NvU64 need_bytes)
+static NvU64 nv_q_drain_for(NvU64 need_bytes, bool expired_only = false)
 {
     if (!nv_q_lock || !need_bytes) return 0;
-    NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
     NvU64 freed = 0;
     while (freed < need_bytes) {
         nv_xnu_alloc *out[16]; NvU64 outT[16], outP[16], *outS[16], outN[16]; int nout = 0; bool early[16];
         IOLockLock(nv_q_lock);
+        NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
         NvU64 batch_bytes = 0;
         while (nv_q_n && nout < 16 && freed + batch_bytes < need_bytes) {
             nv_q_ent &e = nv_q[nv_q_head];
             early[nout] = now - e.t_ns < kNvQHoldNs;
+            if (expired_only && (early[nout] || e.a->bytes > need_bytes - batch_bytes)) break;
             out[nout] = e.a; outT[nout] = e.t_ns; outP[nout] = e.phys0; outS[nout] = e.snap; outN[nout] = e.nsnap;
             batch_bytes += e.a->bytes;
-            nv_q_bytes -= e.a->bytes; nv_q_head = (nv_q_head + 1) % kNvQMax; nv_q_n--;
+            nv_q_pop_locked();
             nout++;
         }
+        nv_q_publish_locked();
         IOLockUnlock(nv_q_lock);
         if (!nout) break;
         for (int i = 0; i < nout; i++) {
@@ -363,8 +401,22 @@ static NvU64 nv_q_drain_for(NvU64 need_bytes)
             nv_q_release(o);
             freed += ob;
         }
+        if (expired_only) {
+            __atomic_add_fetch(&nv_q_trimmed_bytes, (int64_t)batch_bytes, __ATOMIC_RELAXED);
+            break;
+        }
     }
     return freed;
+}
+
+static void nv_q_trim_expired(NvU64 request_bytes)
+{
+    const NvU64 due = __atomic_load_n(&nv_q_due_ns, __ATOMIC_ACQUIRE);
+    if (!due) return;
+    const NvU64 budget = request_bytes < (1ULL << 20) ? (1ULL << 20) : request_bytes;
+    if (__atomic_load_n(&nv_q_front_bytes, __ATOMIC_RELAXED) > budget) return;
+    NvU64 now = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    if (now >= due) nv_q_drain_for(budget, true);
 }
 
 static void nv_q_init(void)
@@ -1185,6 +1237,7 @@ static void nv_pv_start(void)
     kprintf("NVRM-xnu: PV-SENTINEL armed: pages 0x%x managed %llu detect-only\n", nv_pv_last, nv_pv_managed_n);
 }
 
+SYSCTL_QUAD(_debug, OID_AUTO, nvrm_sys_pinned_bytes, CTLFLAG_RD, &nv_pm_pinned_bytes, "NVRM kernel-map overlap bytes pinned at retirement, cumulative");
 extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 
 static void nv_sys_sysctl_init(void)
@@ -1195,6 +1248,12 @@ static void nv_sys_sysctl_init(void)
         sysctl_register_oid(&sysctl__debug_nvrm_sys_peak_pages);
         sysctl_register_oid(&sysctl__debug_nvrm_sys_cap_pages);
         sysctl_register_oid(&sysctl__debug_nvrm_sys_refused);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_quarantine_bytes);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_snapshot_bytes);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_trimmed_bytes);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_skipped_snap_bytes);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_mapped_pages);
+        sysctl_register_oid(&sysctl__debug_nvrm_sys_pinned_bytes);
     }
 }
 
@@ -1268,6 +1327,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     const bool privileged = is_kernel || nvrm_uid_privileged(caller_uid);
     bool sys_enforce = true;
     const NvU64 sys_cap = nv_sys_cap_config(&sys_enforce);
+    nv_q_trim_expired(bytes);
     NvU64 sys_live = 0;
     if (!nv_sys_try_reserve(page_count, is_kernel, privileged, sys_cap, sys_enforce, &sys_live)) {
         nv_q_drain_for(bytes);

@@ -26,11 +26,13 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
 @class NVMTLHeap;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
     void *_hostPtr; size_t _hostLen; id _hostDealloc;
+    void *_hostAlias; /* private address of a shared mapping for NoCopy staging only */
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
     nvk_buffer _shadow; int _syncOut; int _zshadow;
     int _deferReadback;
     void *_swc;   /* nvmtl_swc*: this Shared buffer has a VRAM working copy (_b) and its system-memory side in _shadow */
-    NSUInteger _dirtyLo, _dirtyHi; } @end
+    NSUInteger _dirtyLo, _dirtyHi;
+    struct nvmtl_bgrace *_importGrace; } @end
 #include <sched.h>
 static inline void nvmtl_buf_settle(NVMTLBuffer *b) {
     if (!__atomic_load_n(&b->_zshadow, __ATOMIC_ACQUIRE)) return;
@@ -82,9 +84,14 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @end
 BOOL nvmtl_p010_windowserver_texture(NVMTLTexture *texture);
 
+enum { NVMTL_FIXED_SAMPLER_CAPACITY = 4 };
+@class NVMTLSamplerState;
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   uint8_t _bindingMetadataEmpty; // Atomic, monotonic cache of empty immutable binding metadata.
+  uint8_t _bindingFixedCount, _bindingFixedSlots[NVMTL_FIXED_SAMPLER_CAPACITY];
+  uint32_t _bindingFixedMask;
+  NVMTLSamplerState *_bindingFixedSamplers[NVMTL_FIXED_SAMPLER_CAPACITY];
   id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
@@ -134,13 +141,13 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask;
+  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; BOOL _jbrMaskQuads; uint8_t _optionalColours;
   NVMTLFunction *_descVert, *_descFrag; /* _descriptor's functions, read once instead of two property sends per draw */ } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   // _resSets: the residency sets this queue was given. A set retains its allocations, so holding the
   // set is what keeps them alive; without this nobody did, and an app that handed its only reference
   // to the queue had every resource in the set freed under work the queue had not finished.
-  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
+  @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; unsigned _callbackBatches, _callbackTarget; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount; NSMutableArray *_resSets;
 } @end
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
@@ -266,9 +273,10 @@ int nvmtl_gpu_icb_on(void);
 @interface NVMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> { @public NVMTLCommandBuffer *_cb; __weak NVMTLCommandBuffer *_owner; } @end
 uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
+@class NVMTLRenderTraceTextures;
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
-  uint32_t _framePart; __strong NVMTLTexture *_frameVertexTextures[NVMTL_NBUFAT], *_frameFragmentTextures[NVMTL_NBUFAT];
+  uint32_t _framePart; NVMTLRenderTraceTextures *_frameBindings;
   __strong NVMTLTexture *_frameResolves[NVMTL_NCOL];
   __strong NVMTLTexture *_frameDepth, *_frameDepthResolve;
   NVMTLTexture *_resolve; uint32_t _passSamples;
@@ -292,18 +300,22 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   uint32_t _visSlot; NSUInteger _visOffset;
   BOOL _visActive, _visPending;
   NSMutableArray *_visRecords;
-  nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused, _passWritten;
+  nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused, _passWritten; uint8_t _absentColours;
 } @end
 @interface NVMTLRenderCommandEncoder ()
 // this class's own implementation, which the deferred encoder replays a recorded two-argument call into
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u;
-- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d;
+- (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d
+                 colors:(MTLRenderPassColorAttachmentDescriptorArray *)colors
+                primary:(MTLRenderPassColorAttachmentDescriptor *)primary
+                  depth:(MTLRenderPassDepthAttachmentDescriptor *)da
+           depthTexture:(id<MTLTexture>)depthTarget;
 - (BOOL)nvmtlBeginPassLoad:(uint32_t)load;
 - (void)nvmtlApplyDepthStencil;
 @end
 
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
+void nvmtl_bind_embedded(__unsafe_unretained NVMTLCommandBuffer *cb, uint32_t set, __unsafe_unretained NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
 void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLComputeCommandEncoder *e);
 // the NSArray form of one binding ({buffer, offset} or {buffer, offset, length, base}), for the few readers that want it
 static inline NSArray *nvmtl_bufat(NVMTLComputeCommandEncoder *e, NSUInteger i) {
@@ -406,7 +418,7 @@ BOOL nvmtl_air_ray_grid_only(NVMTLFunction *fn);
 @interface NVMTLHeap () { @public MTLHazardTrackingMode _hazard; } @end
 // hazard model (nvmtl_hazard.h): which buffer slots and textures each stage of a pipeline writes, from its reflection
 @interface NVMTLRenderPipelineState () { @public int _hzReady; uint32_t _hzBuf[2]; uint64_t _hzTex[2][2]; uint64_t _hzRTex[2][2]; } @end
-@interface NVMTLComputePipelineState () { @public int _hzReady; uint32_t _hzBuf; uint64_t _hzTex[2]; uint64_t _hzRTex[2]; } @end
+@interface NVMTLComputePipelineState () { @public int _hzReady; uint32_t _hzBuf; uint64_t _hzTex[2]; uint64_t _hzRTex[2]; int _surfaceReadsReady; uint64_t _surfaceReads[2]; } @end
 @interface NVMTLIndirectCommandBuffer () { @public MTLResourceOptions _opts; } @end
 @interface NVMTLBuffer () { @public uint32_t _purge; } @end
 @interface NVMTLTexture () { @public uint32_t _purge; } @end

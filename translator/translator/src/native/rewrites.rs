@@ -1208,6 +1208,9 @@ pub(crate) fn construct_cfg_functions_module(
         ));
     }
     finish_id_deleting_rewrite(module, defined_before, changed);
+    if opaque_image_select::has_opaque_image_merge_consumer(module) {
+        opaque_image_select::construct_opaque_image_selects(module);
+    }
     add_native_module_capabilities(module);
     Ok(())
 }

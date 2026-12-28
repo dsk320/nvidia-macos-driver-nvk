@@ -511,7 +511,7 @@ fn construct_opaque_image_merges(module: &mut Module) -> bool {
     true
 }
 
-fn has_opaque_image_merge_consumer(module: &Module) -> bool {
+pub(super) fn has_opaque_image_merge_consumer(module: &Module) -> bool {
     let merge_ids = module
         .functions
         .iter()

@@ -2,11 +2,22 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::{HashMap, HashSet};
 
-pub const TABLE_ENTRIES: u32 = 64;
+// G1 binding 640 mirrors NVMTL_TABLE_BYTES: 32 buffers + 32 self-pointers + 128 texture indices.
+pub const TABLE_ENTRIES: u32 = 192;
+// G2 has a different legacy layout. Preserve its 512-byte prefix and inline member offset.
+pub const G2_TABLE_ENTRIES: u32 = 64;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 
 pub fn convert(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    convert_entries(bytes, TABLE_ENTRIES)
+}
+
+pub fn convert_g2(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    convert_entries(bytes, G2_TABLE_ENTRIES)
+}
+
+fn convert_entries(bytes: &[u8], count_entries: u32) -> Result<Vec<u8>, String> {
     let mut m = rspirv::dr::load_bytes(bytes).map_err(|e| e.to_string())?;
     let Some(table) = m.annotations.iter().find_map(|a| match a.operands.as_slice() {
         [Operand::IdRef(n), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(b)] if *b == TABLE_BINDING => Some(*n),
@@ -38,7 +49,7 @@ pub fn convert(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let tpos = m.types_global_values.iter().position(|i| i.result_id == Some(table)).unwrap();
     let mut tvar = m.types_global_values.remove(tpos);
     m.types_global_values.extend([
-        Instruction::new(Op::Constant, Some(uint), Some(count), vec![Operand::LiteralBit32(TABLE_ENTRIES)]),
+        Instruction::new(Op::Constant, Some(uint), Some(count), vec![Operand::LiteralBit32(count_entries)]),
         Instruction::new(Op::TypeArray, None, Some(arr2), vec![Operand::IdRef(elem), Operand::IdRef(count)]),
         Instruction::new(Op::TypeStruct, None, Some(block2), vec![Operand::IdRef(arr2)]),
         Instruction::new(Op::TypePointer, None, Some(ptr2), vec![Operand::StorageClass(StorageClass::Uniform), Operand::IdRef(block2)]),

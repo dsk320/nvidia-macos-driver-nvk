@@ -332,7 +332,39 @@ pub(in crate::passes) fn lower_sample(
              the gradient the call carries"
         ));
     }
-    if is_int_tex {
+    // An integer Cube needs a sampled image: OpImageFetch cannot address Cube with a
+    // direction. For an explicit-level nearest sampler, let the existing sampled-image
+    // path preserve the float3 direction, integer result and LOD. Do not approximate
+    // linear filtering, bias, comparison, gradients or a texel offset with a fetch.
+    let direct_integer_cube = is_int_tex
+        && dim == Dim::DimCube
+        && !arrayed
+        && name.starts_with("air.sample_texture_cube.")
+        && matches!(args.len(), 6 | 7)
+        && const_bool_value(ctx, args[3]) == Some(true)
+        && value_result_type(ctx, args[4]).is_some_and(|ty| is_f32_scalar(ctx, ty))
+        && (args.len() == 6 || float_operand_is_constant_zero(ctx, args[5]))
+        && value_result_type(ctx, coord)
+            .and_then(|ty| vector_type_shape(ctx, ty))
+            .is_some_and(|(elem, lanes)| lanes == 3 && is_f32_scalar(ctx, elem))
+        && ctx.sampler_states.get(&samp).is_some_and(|s| {
+            use crate::reflect::{SamplerCompareFunction, SamplerFilter, SamplerReduction};
+            s.coordinates == SamplerCoordinates::Normalized
+                && s.min_filter == SamplerFilter::Nearest
+                && s.mag_filter == SamplerFilter::Nearest
+                && s.mip_filter != SamplerMipFilter::Linear
+                && s.max_anisotropy == 1
+                && s.lod_bias == 0.0
+                && s.reduction == SamplerReduction::WeightedAverage
+                && matches!(
+                    s.compare_function,
+                    SamplerCompareFunction::None | SamplerCompareFunction::Never
+                )
+                && [s.address_mode_s, s.address_mode_t, s.address_mode_r]
+                    .iter()
+                    .all(|&m| m == SamplerAddressMode::ClampToEdge)
+        });
+    if is_int_tex && !direct_integer_cube {
         if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
             let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
                 Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,

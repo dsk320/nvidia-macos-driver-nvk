@@ -216,6 +216,7 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
         || callee.starts_with("air.get_height_texture")
         || callee.starts_with("air.get_depth_texture")
         || callee.starts_with("air.get_array_size_texture")
+        || callee.starts_with("air.get_array_size_depth")
         || callee.starts_with("air.get_width_depth")
         || callee.starts_with("air.get_height_depth")
         || callee.starts_with("air.get_depth_depth")
@@ -409,6 +410,19 @@ impl Emitter {
             .map(|((_func, name), pointee)| (name.clone(), pointee.clone()))
             .collect();
         self.pointer_nullness.clear();
+        self.bounded_null_geps.clear();
+        if !self.function_param_nullness.is_empty() {
+            for inst in f.carrier_insts() {
+                let Some(call) = inst.call() else { continue; };
+                for (i, arg) in call.args.iter().enumerate() {
+                    let LlValue::Local(name) = &arg.value else { continue; };
+                    if self.function_param_nullness.contains(&(call.callee.clone(),i))
+                        && self.bounded_helper_gep(f, name) {
+                        self.bounded_null_geps.insert(name.clone());
+                    }
+                }
+            }
+        }
         self.bda_inttoptr_sources.clear();
         self.opaque_resource_payload_loads.clear();
         self.bda_forward_sources.clear();

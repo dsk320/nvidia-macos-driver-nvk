@@ -33,7 +33,7 @@ mark_functions = '\n'.join(method(accel, signature) for signature in (
     'static bool nvSurfMarkIf(',
     'static void nvSurfMark(unsigned int id, bool pending)\n{',
     'static bool nvSurfMarkUntraced(',
-    'static bool nvSurfWaitReady(unsigned int id, bool keepPending)\n{',
+    'static bool nvSurfWaitReady(unsigned int id, bool keepPending, bool guardBgra)\n{',
     'static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{',
     'static int nvAccelSurfaceGpuOnSysctl SYSCTL_HANDLER_ARGS\n{'))
 
@@ -122,7 +122,7 @@ static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *ns) { *ns=time;
 static void IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, unsigned) {
     std::unique_lock<std::mutex> lock(l->mutex, std::adopt_lock);
     if (role==Capture && captureSleeping) captureSleeping->signal();
-    l->cv.wait_until(lock, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline)));
+    l->cv.wait_until(lock, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(deadline-clockSkew)));
     lock.release();  // IOLockSleepDeadline returns with the original lock held.
 }
 static bool OSCompareAndSwapPtr(void *old, void *value, void *volatile *address) {
@@ -136,7 +136,7 @@ static void proc_selfname(char *name, int length) { std::snprintf(name, length, 
 static task_t current_task() { return reinterpret_cast<void *>(1); }
 static thread_local uint32_t callerUid = kNvWindowServerUid;
 static uint32_t kauth_getuid() { return callerUid; }
-static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
+static bool nvSurfWaitReady(unsigned int id, bool keepPending = false, bool guardBgra = false);
 static void nvSurfMark(unsigned int id, bool pending);
 @@PENDING@@
 @@MARK_FUNCTIONS@@
@@ -499,6 +499,16 @@ static void staleHolds() {
     assert(second && second!=first);
     assert(!sendMark(client,30,0));
 
+    const unsigned live=sendGroup(client,39,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true);
+    assert(live);
+    advanceMs(1200);
+    assert(sendGroup(client,39,NVRM_SS_PLANE_GPU_GROUP_JOIN,live,true)==live);
+    advanceMs(1100);
+    assert(!nvSurfWaitReady(39,false,true) && isPending(39));
+    assert(sendGroup(client,39,NVRM_SS_PLANE_GPU_GROUP_READY,live,false)==live && isPending(39));
+    assert(sendGroup(client,39,NVRM_SS_PLANE_GPU_GROUP_READY,live,false)==live && !isPending(39));
+    assert(nvSurfWaitReady(39,false,true));
+    puts("PASS: a successful writer JOIN renews the pending surface, last READY releases it");
     const unsigned stale=sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true);
     assert(stale && stale<=NVRM_SS_PLANE_GPU_GROUP_COOKIE_MAX);
     assert(!sendGroup(client,31,NVRM_SS_PLANE_GPU_GROUP_BEGIN,0,true));

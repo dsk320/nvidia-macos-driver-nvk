@@ -9,6 +9,8 @@
 #import <IOSurface/IOSurfaceRef.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include "nvmtl_host_range.h"
+static struct nvmtl_bgrace *nvmtl_reserve_import_grace(void);
 @implementation NVMTLDevice (Contract)
 - (NSUInteger)doubleFPConfig { return 0; }
 - (NSUInteger)featureProfile { return 10002; }
@@ -24,6 +26,7 @@ static void nvbt(const char *tag, int *count, int max);
 // first unmapped byte (EXC_BAD_ACCESS exactly at the end of the caller's MALLOC_LARGE region).
 static size_t nvmtl_readable_extent(const void *p, size_t len)
 {
+    if (!p || len > UINTPTR_MAX - (uintptr_t)p) return 0;
     const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)p, end = start + len;
     mach_vm_address_t cur = start;
     while (cur < end) {
@@ -31,7 +34,9 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         const kern_return_t kr = mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
         if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (kr != KERN_SUCCESS || ra > cur || !(info.protection & VM_PROT_READ)) break;
+        if (kr != KERN_SUCCESS || cnt < VM_REGION_BASIC_INFO_COUNT_64 || ra > cur ||
+            rs <= cur - ra || !(info.protection & VM_PROT_READ)) break;
+        if (rs >= end - ra) return len;
         cur = ra + rs;
     }
     return cur >= end ? len : (size_t)(cur - start);
@@ -53,6 +58,7 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: NULL pointer, %lu bytes -> a zero-filled buffer of our own; its deallocator gets (NULL, %lu)", (unsigned long)a1, (unsigned long)a1); }
         return z;
     }
+    if (a1 > UINTPTR_MAX - (uintptr_t)a0) return nil;
     // Never read past what the caller really mapped (see nvmtl_readable_extent).
     const size_t readable = nvmtl_readable_extent(a0, (size_t)a1);
     if (readable < (size_t)a1) {
@@ -62,7 +68,12 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
     NVMTLBuffer *b = [NVMTLBuffer new];
     b->_storage = sm;
     b->_ropt = a2 & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
-    b->_hostDealloc = a3 ? [a3 copy] : nil;
+    // A NoCopy buffer can be a GPU destination even if first used as input.
+    // Only import a wholly read/write range. Mixed and read-only inputs are
+    // live copy sources and stay in the submission's normal refresh set.
+    const BOOL writable = readable == (size_t)a1 && nvmtl_host_writable(a0, NULL, a1) == a1;
+    struct nvmtl_bgrace *grace = a3 && writable ? nvmtl_reserve_import_grace() : NULL;
+    const BOOL canImport = writable && (!a3 || grace);
     // Managed on a discrete GPU means the GPU works on its own copy, synchronized by didModifyRange (CPU -> GPU) and
     // synchronizeResource (GPU -> CPU). Apple's OpenCL wraps every cl_mem this way; importing the pages zero-copy put
     // every kernel access across PCIe instead (a 5600x4200 byte-image rotate: 6.6 s per dispatch, Geekbench 6 OpenCL
@@ -83,7 +94,9 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
         nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
               (unsigned long)vramMin, e ? e : "unset");
     }
-    if (sm == MTLStorageModeManaged && a1 >= vramMin && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && canImport && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+        b->_importGrace = grace;
+        b->_hostDealloc = a3 ? [a3 copy] : nil;
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -106,7 +119,10 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
             memset(&b->_shadow, 0, sizeof b->_shadow);
             if (s && nvmtl_swc_init(s, a1) == 0 && nvmtl_vk_buffer_create(a1, 1, &b->_shadow) == 0 && b->_shadow.map &&
                 nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0 && !b->_b.map) {
+                free(grace);
+                b->_hostDealloc = a3 ? [a3 copy] : nil;
                 b->_hostPtr = a0; b->_hostLen = (size_t)a1; b->_swc = s;
+                if (writable) b->_hostAlias = nvmtl_host_keep(a0, a1);
                 { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes at %p cannot be imported -> VRAM copy with owned staging", (unsigned long)a1, a0); }
                 return b;
             }
@@ -118,16 +134,21 @@ static size_t nvmtl_readable_extent(const void *p, size_t len)
             nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM copy refused - the system-memory copy", (unsigned long)a1);
         }
     }
-    if (readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+    if (canImport && readable == (size_t)a1 && nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
+        b->_importGrace = grace;
+        b->_hostDealloc = a3 ? [a3 copy] : nil;
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
         return b;
     }
+    free(grace);
     if (nvmtl_vk_buffer_create(a1, 1, &b->_b) || !b->_b.map) {
         nvmtl_alloc_failed("newBufferWithBytesNoCopy");
         nvlog("newBufferWithBytesNoCopy: could neither import nor allocate %lu bytes -> nil", (unsigned long)a1);
         return nil;
     }
-    if (readable) memcpy(b->_b.map, a0, readable);
+    b->_hostDealloc = a3 ? [a3 copy] : nil;
+    if (writable) b->_hostAlias = nvmtl_host_keep(a0, a1);
+    if (readable) memcpy(b->_b.map, b->_hostAlias ?: a0, readable);
     if (readable < (size_t)a1) {
         memset((uint8_t *)b->_b.map + readable, 0, (size_t)a1 - readable);
         // the per-submission resync copies _hostLen bytes each way, and the deallocator gets _hostLen: clamp the first,

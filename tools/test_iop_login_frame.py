@@ -241,7 +241,8 @@ static unsigned nvSurfWriterForCopy(unsigned sid, unsigned queuedWriter) {
     assert(sid == 77);
     return queuedWriter;
 }
-static bool nvSurfWaitReady(unsigned id) { assert(id == 77); ++waits; return ready; }
+static bool nvAccelIopGuardBgra() { return true; }
+static bool nvSurfWaitReady(unsigned id, bool, bool) { assert(id == 77); ++waits; return ready; }
 static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
     const bool expectedStrict = head == kNvrmGopSlot || (NVAccel::gAccel && NVAccel::gAccel->fb->buffered);
     assert(strict == expectedStrict);
@@ -337,6 +338,7 @@ int main(int argc, char **argv) {
     if (test == "scanout-asleep") { a.scanout.flags = NVRM_VRAM_SCANOUT_ASLEEP; copied = false; }
     if (test == "home-not-ready") { homeResult = kIOReturnNotReady; copied = false; }
     if (test == "source-not-current") { current = false; copied = false; }
+    if (test == "bgra-not-ready") { ready = false; copied = false; }
     if (test == "intel-not-ready") { ready = false; copied = false; }
     if (test == "gop-not-ready") { ready = false; copied = false; }
     if (test == "gop-stale") { current = false; copied = false; }
@@ -401,6 +403,7 @@ int main(int argc, char **argv) {
         CHECK(fb.completed == (directDone ? NMINTELFB_GPU_READY : copied ? NMINTELFB_CPU_READY : NMINTELFB_CANCEL));
     }
     if (!bgra) CHECK(memcpyCalls == 0);
+    if (test == "bgra-not-ready") CHECK(waits == 1 && copyChecks == 0 && homes == 0 && gCntIopOk == 0);
     if (test == "bgra-flip") CHECK(waits == 0 && copyChecks == 0 && homes == 0 && gCntIopOk == 1);
     if (copied && !bgra) CHECK(waits == 1 && copyChecks == 1 && homes == (gop || managed ? 0 : 1));
     if (test == "home-not-ready") CHECK(result == kIOReturnSuccess && waits == 1 && copyChecks == 1 && homes == 1 && gCntIopOk == 0);
@@ -417,7 +420,7 @@ CASES = (
     "trace-copy", "trace-copy-rewritten", "buffered-bgra-route", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
     "hdr-copy", "hdr-copy-wrong-dimensions",
     "managed-copy", "managed-stale",
-    "bgra", "bgra-flip", "resource", "intel-bgra", "intel-bgra-direct",
+    "bgra", "bgra-flip", "bgra-not-ready", "resource", "intel-bgra", "intel-bgra-direct",
     "intel", "intel-memcpy", "intel-direct", "intel-legacy", "intel-finish-refused",
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",
     "short-map", "failed-map", "failed-prepare", "missing-descriptor",

@@ -1,6 +1,67 @@
 use super::*;
 
 impl Emitter {
+    // Function pointers cannot be selected directly without VariablePointers.
+    // For two proven elements of one stack array select the subscript, then
+    // emit an ordinary GEP. Do not speculate a load from the unselected arm.
+    fn select_stack_array_element(
+        &mut self,
+        name: &str,
+        lhs: &LlValue,
+        rhs: &LlValue,
+        cond: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (LlValue::Local(a), LlValue::Local(b)) = (lhs, rhs) else {
+            return Ok(false);
+        };
+        let (Some(left), Some(right)) = (self.forward_geps.get(a), self.forward_geps.get(b)) else {
+            return Ok(false);
+        };
+        if left.base != right.base || left.source_ty != right.source_ty
+            || left.indices.len() != 2 || right.indices.len() != 2
+            || const_index(left.indices.first()) != Some(0)
+            || const_index(right.indices.first()) != Some(0)
+            || left.indices[1].ty != LlType::Int(32) || right.indices[1].ty != LlType::Int(32)
+        {
+            return Ok(false);
+        }
+        let (LlValue::Local(root), LlType::Array(elem, len)) = (&left.base.value, &left.source_ty) else {
+            return Ok(false);
+        };
+        if self.pointer_storage.get(root) != Some(&StorageClass::Function)
+            || self.pointer_pointees.get(root) != Some(&left.source_ty)
+            || !matches!(elem.as_ref(), LlType::Float | LlType::Int(32))
+            || [a, b].iter().any(|v| self.unmodeled_pointers.contains(*v))
+        {
+            return Ok(false);
+        }
+        let (Some(i), Some(j)) = (const_index(left.indices.last()), const_index(right.indices.last())) else {
+            return Ok(false);
+        };
+        if i >= *len || j >= *len || i > i32::MAX as u32 || j > i32::MAX as u32 {
+            return Ok(false);
+        }
+        let mut gep = left.clone();
+        gep.inbounds &= right.inbounds;
+        let ty = LlType::Int(32);
+        let ty_id = self.type_id(&ty)?;
+        let mut index_name = pointer_index_name(name);
+        while self.tir_result_types.contains_key(&index_name) || self.values.contains_key(&index_name) {
+            index_name.push('_');
+        }
+        let selected = self.result_id(&index_name, &ty)?;
+        let i = self.const_uint(i)?;
+        let j = self.const_uint(j)?;
+        instructions.push(Self::inst(
+            Op::Select, Some(ty_id), Some(selected),
+            vec![Operand::IdRef(cond), Operand::IdRef(i), Operand::IdRef(j)],
+        ));
+        gep.indices[1].value = LlValue::Local(index_name);
+        self.emit_gep_result(name, &gep, instructions)?;
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_select_resolved(
         &mut self,
         cond: TypedValue,
@@ -17,7 +78,67 @@ impl Emitter {
             ));
         }
         let cond_id = self.value_id_in(&cond.value, &cond.ty, instructions)?;
-        if let LlType::Ptr(_) = result_ty {
+        if result_ty == LlType::Ptr(0) && matches!(cond.ty, LlType::Bool | LlType::Int(1))
+            && self.select_stack_array_element(
+                &name, &true_value.value, &false_value.value, cond_id, instructions,
+            )?
+        {
+            return Ok(());
+        }
+        if let LlType::Ptr(addrspace) = result_ty {
+            let tree_arm_for = |emitter: &Self, value: &LlValue| -> Option<SelectedAccessArm> {
+                match value {
+                    LlValue::Zero => Some(SelectedAccessArm::Null),
+                    LlValue::Local(local) => {
+                        if let Some(tree) = emitter.selected_access_trees.get(local).cloned() {
+                            return Some(SelectedAccessArm::Nested(Box::new(tree)));
+                        }
+                        if let Some(raw) = emitter.raw_offsets.get(local).cloned() {
+                            if !raw.unmodelable
+                                && !(emitter.bda_device_pointers && raw.device_addr_base.is_some())
+                            {
+                                return Some(SelectedAccessArm::Raw(raw));
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            let has_tree_arm = matches!(&true_value.value, LlValue::Local(l) if self.selected_access_trees.contains_key(l))
+                || matches!(&false_value.value, LlValue::Local(l) if self.selected_access_trees.contains_key(l));
+            let has_nullable_raw_arm = matches!(
+                (&true_value.value, &false_value.value),
+                (LlValue::Zero, LlValue::Local(l)) | (LlValue::Local(l), LlValue::Zero)
+                    if self.raw_offsets.get(l).is_some_and(|raw| !raw.unmodelable && !(self.bda_device_pointers && raw.device_addr_base.is_some()))
+            );
+            if (has_tree_arm || has_nullable_raw_arm)
+                && !self.pointer_phi_incoming_values.contains(&name)
+            {
+                if let (Some(true_arm), Some(false_arm)) = (
+                    tree_arm_for(self, &true_value.value),
+                    tree_arm_for(self, &false_value.value),
+                ) {
+                    let pointee = self
+                        .tir_use_pointees
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(LlType::Int(8));
+                    let tree = SelectedAccessTree {
+                        cond: cond_id,
+                        true_arm,
+                        false_arm,
+                        pointee: pointee.clone(),
+                    };
+                    let is_null = self.selected_access_tree_nullness_id(&tree, instructions)?;
+                    self.record_pointer_nullness(name.clone(), is_null);
+                    self.pointer_storage
+                        .insert(name.clone(), llvm_pointer_storage(addrspace)?);
+                    self.pointer_pointees.insert(name.clone(), pointee);
+                    self.selected_access_trees.insert(name, tree);
+                    return Ok(());
+                }
+            }
             let arm_is_deferred = |value: &LlValue| {
                 matches!(value, LlValue::Local(local)
                     if self.selected_pointers.contains_key(local)
@@ -245,7 +366,7 @@ impl Emitter {
                 Operand::IdRef(false_id),
             ],
         ));
-        if let Some(meta) = pointer_meta {
+        if let Some(mut meta) = pointer_meta {
             let selected = SelectedPointer {
                 ty: result_ty.clone(),
                 cond: cond_id,
@@ -257,7 +378,25 @@ impl Emitter {
                     self.record_pointer_nullness(name.clone(), is_null);
                 }
             }
+            if meta.pointee.is_none()
+                && self.type_pointer_pointee_id(result_type) == self.type_id(&LlType::Int(8)).ok()
+            {
+                meta.pointee = Some(LlType::Int(8));
+            }
+            if matches!(meta.pointee, Some(LlType::Int(8)))
+                && matches!(
+                    meta.storage,
+                    StorageClass::StorageBuffer | StorageClass::UniformConstant
+                )
+            {
+                self.byte_view_pointers.insert(name.clone());
+            }
             self.record_pointer_meta(name.clone(), meta);
+        } else if matches!(result_ty, LlType::Ptr(_))
+            && self.type_pointer_pointee_id(result_type) == self.type_id(&LlType::Int(8)).ok()
+        {
+            self.pointer_pointees.insert(name.clone(), LlType::Int(8));
+            self.byte_view_pointers.insert(name.clone());
         }
         if let Some(provenance) = pointer_provenance {
             self.gep_provenance.insert(name.clone(), provenance);

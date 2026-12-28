@@ -1,5 +1,5 @@
 use crate::fxhash::{HashMap, HashSet};
-use super::lex::split_top_level;
+use super::lex::{matching_delim, split_top_level};
 
 pub(super) fn inline_direct_function_pointer_consumers(
     san_ll: &str,
@@ -782,11 +782,12 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
         };
         out.push_str(&rest[..=open]);
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
+        // An incoming PHI value can contain array types and aggregate constants.
+        let Some(close) = matching_delim(rest, open, '[', ']') else {
             out.push_str(after);
             break;
         };
-        let inner = &after[..close];
+        let inner = &rest[open + 1..close];
         let parts = split_top_level(inner, ',');
         if parts.len() == 2 {
             let val = parts[0].trim();
@@ -800,7 +801,7 @@ fn rename_phi_pred_labels(line: &str, label_map: &HashMap<String, String>) -> St
             out.push_str(inner);
         }
         out.push(']');
-        rest = &after[close + 1..];
+        rest = &rest[close + 1..];
     }
     out
 }
@@ -1400,6 +1401,18 @@ fn inline_body_single_target(
     Some(body)
 }
 
+// A loop edge or a successor block may be printed before its dominating call.
+// Replace uses only in the caller. The callee's inserted instructions have
+// their own namespace and need no second rewrite.
+fn rewrite_result_uses(body: &mut [String], idx: usize, inserted: usize, from: &str, to: &str) {
+    let (before, rest) = body.split_at_mut(idx);
+    for line in before.iter_mut().chain(rest[inserted..].iter_mut()) {
+        if line.contains(from) {
+            rename_single_value_in_place(line, from, to);
+        }
+    }
+}
+
 fn inline_one_in_place(
     body: &mut Vec<String>,
     idx: usize,
@@ -1540,9 +1553,7 @@ fn inline_one_in_place(
 
     body.splice(idx..idx + 1, inserted);
     if let Some((from, to)) = return_rename {
-        for line in &mut body[idx + inserted_len..] {
-            rename_single_value_in_place(line, from, &to);
-        }
+        rewrite_result_uses(body, idx, inserted_len, from, &to);
     }
     Some(inserted_len)
 }
@@ -1595,9 +1606,7 @@ fn inline_single_block_leaf_in_place(
     let inserted_len = replacement.len();
     body.splice(idx..idx + 1, replacement);
     if let Some(result) = &call.result {
-        for line in &mut body[idx + inserted_len..] {
-            rename_single_value_in_place(line, result, &returned);
-        }
+        rewrite_result_uses(body, idx, inserted_len, result, &returned);
     }
     Some(inserted_len)
 }
@@ -1616,11 +1625,12 @@ fn relabel_phi_preds_in_place(line: &mut String, bcall: &str, cont: &str) {
         };
         out.push_str(&rest[..=open]);
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
+        // An incoming PHI value can contain array types and aggregate constants.
+        let Some(close) = matching_delim(rest, open, '[', ']') else {
             out.push_str(after);
             break;
         };
-        let inner = &after[..close];
+        let inner = &rest[open + 1..close];
         let parts = split_top_level(inner, ',');
         if parts.len() == 2 {
             let val = parts[0].trim();
@@ -1640,7 +1650,7 @@ fn relabel_phi_preds_in_place(line: &mut String, bcall: &str, cont: &str) {
             out.push_str(inner);
         }
         out.push(']');
-        rest = &after[close + 1..];
+        rest = &rest[close + 1..];
     }
     if matched {
         *line = out;
@@ -1810,10 +1820,10 @@ fn inline_one(
             return None;
         }
         if non_void.len() == 1 {
-            let mut return_value = HashMap::default();
-            return_value.insert(result.clone(), non_void[0].0.clone());
-            for line in &mut after_relabeled {
-                *line = rename_line(line, &return_value, &HashMap::default());
+            for line in new_body[..idx].iter_mut().chain(after_relabeled.iter_mut()) {
+                if line.contains(result) {
+                    rename_single_value_in_place(line, result, &non_void[0].0);
+                }
             }
         } else {
             let ret_ty = if !call.ret_ty.is_empty() {
@@ -1877,20 +1887,17 @@ fn inline_single_block_leaf(
         replacement.push(rename_line(line, &value_map, &HashMap::default()));
     }
     let returned = returned?;
-    let mut after = body[idx + 1..].to_vec();
+    let mut new_body = Vec::with_capacity(body.len() + replacement.len());
+    new_body.extend_from_slice(&body[..idx]);
+    let inserted = replacement.len();
+    new_body.extend(replacement);
+    new_body.extend_from_slice(&body[idx + 1..]);
     if let Some(result) = &call.result {
         if returned.is_empty() {
             return None;
         }
-        let result_map = crate::fxhash::map_from([(result.clone(), returned)]);
-        for line in &mut after {
-            *line = rename_line(line, &result_map, &HashMap::default());
-        }
+        rewrite_result_uses(&mut new_body, idx, inserted, result, &returned);
     }
-    let mut new_body = Vec::with_capacity(body.len() + replacement.len());
-    new_body.extend_from_slice(&body[..idx]);
-    new_body.extend(replacement);
-    new_body.extend(after);
     Some(new_body)
 }
 
@@ -2041,11 +2048,12 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
         };
         out.push_str(&rest[..=open]);
         let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
+        // An incoming PHI value can contain array types and aggregate constants.
+        let Some(close) = matching_delim(rest, open, '[', ']') else {
             out.push_str(after);
             break;
         };
-        let inner = &after[..close];
+        let inner = &rest[open + 1..close];
         let parts = split_top_level(inner, ',');
         if parts.len() == 2 {
             let val = parts[0].trim();
@@ -2060,7 +2068,7 @@ fn relabel_phi_preds(line: &str, bcall: Option<&str>, cont: &str) -> String {
             out.push_str(inner);
         }
         out.push(']');
-        rest = &after[close + 1..];
+        rest = &rest[close + 1..];
     }
     out
 }
@@ -2919,6 +2927,13 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
         let (name, definition) = line.split_once(" = type ")?;
         Some((name.to_string(), super::parse::parse_type(definition).ok()?))
     }).collect::<HashMap<_, _>>();
+    // A fragment with an indirect argument table can trigger raw-buffer
+    // emission for local texture/sampler handles too. Keep the normal
+    // storage path unchanged for compute, vertex, and direct arguments.
+    let indirect_sample = san_ll.contains("!air.fragment =")
+        && san_ll.contains("!\"air.indirect_buffer\"")
+        && san_ll.contains("!\"air.texture\"")
+        && san_ll.contains("!\"air.sampler\"");
     let mut changed = inlined != san_ll;
     for item in &mut items {
         let Item::Func(f) = item else { continue };
@@ -2926,7 +2941,7 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
         // a forwarded pointer can be the base of a further field address (#449), so each round re-spells addresses first
         for _ in 0..4 {
             changed |= canonicalize_local_field_addresses_in(f, &named_types);
-            if !forward_object_fields_in(f, &named_types) {
+            if !forward_object_fields_in(f, &named_types, indirect_sample) {
                 break;
             }
             changed = true;
@@ -3517,7 +3532,9 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
     changed
 }
 
-fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>) -> bool {
+fn forward_object_fields_in(
+    f: &mut FuncBlock, named_types: &HashMap<String, super::ir::LlType>, indirect_sample: bool,
+) -> bool {
     let first_label = f
         .body
         .iter()
@@ -3590,7 +3607,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
                 let cast_ok = casts.iter().all(|c| {
                     !mentions(t, c)
                         || t.split_once(" = ").is_some_and(|(n, _)| n == c.as_str())
-                        || t.contains("@llvm.lifetime.")
+                        || if indirect_sample { is_local_lifetime_call(t) } else { t.contains("@llvm.lifetime.") }
                 });
                 field_ok && cast_ok
             })
@@ -3752,6 +3769,18 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
     }
     let mut value_map: HashMap<String, String> = HashMap::default();
     let mut drop: HashSet<usize> = HashSet::default();
+    // Once the last field load has been forwarded, ANGLE's environment and
+    // then its texture/sampler wrappers become write-only on successive
+    // passes. Leaving a handle in an unused slot can still make the raw
+    // memory emitter request a device buffer address for an opaque texture.
+    // Only remove plain pointer stores to proven write-only stack objects.
+    // The store collector excludes volatile/atomic operations. Never waive
+    // the address checks or substitute a dummy resource.
+    for ((root, _), writes) in &stores {
+        if indirect_sample && write_only.contains(root) && !escaped.contains(root) {
+            drop.extend(writes.iter().map(|(_, line)| *line));
+        }
+    }
     for (i, line) in f.body.iter().enumerate() {
         let t = line.trim();
         let Some((name, rest)) = t.split_once(" = ") else { continue };
@@ -3788,7 +3817,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
         value_map.insert(name.to_string(), value.clone());
         drop.insert(i);
     }
-    if value_map.is_empty() {
+    if drop.is_empty() {
         return false;
     }
     // a forwarded value may itself have been forwarded
@@ -4106,5 +4135,183 @@ mod builder_forward_tests {
     fn a_module_without_aggregates_is_borrowed() {
         let src = "define void @k() {\n  ret void\n}\n";
         assert!(matches!(forward_builder_pointer_fields(src), std::borrow::Cow::Borrowed(_)));
+    }
+}
+
+
+#[cfg(test)]
+mod rc7_nested_phi {
+    use super::*;
+    #[test]
+    fn phi_predecessors_preserve_nested_array_constants() {
+        let line = "%p = phi %Record [ %dynamic, %other ], [ { [4 x float] [float 1.0, float 0.0, float 0.0, float 1.0], [3 x float] poison }, %fallback ]";
+        let mut labels = HashMap::default();
+        labels.insert("other".to_string(), "new.other".to_string());
+        labels.insert("fallback".to_string(), "new.fallback".to_string());
+        let expected = line
+            .replace("%other ]", "%new.other ]")
+            .replace("%fallback ]", "%new.fallback ]");
+        assert_eq!(rename_phi_pred_labels(line, &labels), expected);
+        assert_eq!(
+            relabel_phi_preds(line, Some("fallback"), "continued"),
+            line.replace("%fallback ]", "%continued ]")
+        );
+        let array = "%p = phi [2 x [2 x i32]] [ [[2 x i32] [i32 1, i32 2], [2 x i32] [i32 3, i32 4]], %fallback ], [ %v, %other ]";
+        assert_eq!(
+            rename_phi_pred_labels(array, &labels),
+            array
+                .replace("%fallback ]", "%new.fallback ]")
+                .replace("%other ]", "%new.other ]")
+        );
+        assert_eq!(
+            relabel_phi_preds(array, Some("fallback"), "continued"),
+            array.replace("%fallback ]", "%continued ]")
+        );
+    }
+
+    #[test]
+    fn inlining_preserves_aggregate_phi_edges() {
+        let source = r#"
+%Record = type { [2 x float], i32 }
+define internal %Record @choose(i1 %condition, %Record %value) {
+entry:
+  br i1 %condition, label %dynamic, label %fallback
+dynamic:
+  br label %merge
+fallback:
+  br label %merge
+merge:
+  %result = phi %Record [ %value, %dynamic ], [ { [2 x float] [float 1.0, float 0.0], i32 7 }, %fallback ]
+  ret %Record %result
+}
+define %Record @main(i1 %condition, %Record %value) {
+entry:
+  %result = call %Record @choose(i1 %condition, %Record %value)
+  ret %Record %result
+}
+"#;
+        let out = inline_nonrecursive_internal_calls(source);
+        assert!(!out.contains("call %Record @choose"), "{out}");
+        let phi = out
+            .lines()
+            .find(|line| line.contains(" = phi %Record"))
+            .unwrap();
+        assert!(
+            phi.contains("[ { [2 x float] [float 1.0, float 0.0], i32 7 }, %.inl0.fallback ]"),
+            "{out}"
+        );
+        assert!(out.contains(".inl0.fallback:"), "{out}");
+
+        let source = r#"
+%Record = type { [2 x float], i32 }
+define internal void @side_effect(ptr %output) {
+entry:
+  store i32 1, ptr %output
+  ret void
+}
+define %Record @main(i1 %condition, %Record %value, ptr %output) {
+entry:
+  br i1 %condition, label %dynamic, label %fallback
+dynamic:
+  br label %merge
+fallback:
+  call void @side_effect(ptr %output)
+  br label %merge
+merge:
+  %result = phi %Record [ %value, %dynamic ], [ { [2 x float] [float 1.0, float 0.0], i32 7 }, %fallback ]
+  ret %Record %result
+}
+"#;
+        let out = inline_nonrecursive_internal_calls(source);
+        assert!(!out.contains("call void @side_effect"), "{out}");
+        let phi = out
+            .lines()
+            .find(|line| line.contains(" = phi %Record"))
+            .unwrap();
+        assert!(
+            phi.contains("[ { [2 x float] [float 1.0, float 0.0], i32 7 }, %.inl0.cont ]"),
+            "{out}"
+        );
+        assert!(out.contains(".inl0.cont:"), "{out}");
+    }
+
+
+}
+
+#[cfg(test)]
+mod splat_argument_tests {
+    #[test]
+    fn inlined_vector_constant_keeps_its_splat_constructor() {
+        let args = super::parse_call_args(
+            "<3 x float> splat (float -1.000000e+00), i32 noundef 7, <3 x float> %v",
+        ).unwrap();
+        assert_eq!(args, vec!["splat (float -1.000000e+00)", "7", "%v"]);
+    }
+}
+
+#[cfg(test)]
+mod return_use_tests {
+    use super::*;
+
+    #[test]
+    fn single_return_replaces_uses_in_textually_earlier_successors() {
+        // The exit is printed before its dominating call block. Both inline
+        // implementations must preserve the returned aggregate at that use.
+        let body = [
+            "entry:", "  br label %call_block", "exit:",
+            "  %item = extractvalue { i32, i32 } %value, 0", "  ret i32 %item",
+            "call_block:", "  %value = call { i32, i32 } @helper(i32 37)",
+            "  br label %exit",
+        ].map(str::to_string).to_vec();
+        for preserve_cfg in [false, true] {
+            let signature = parse_def_header(
+                "define internal { i32, i32 } @helper(i32 %x) {"
+            ).unwrap();
+            let callee = ["entry:",
+                "  %pair = insertvalue { i32, i32 } zeroinitializer, i32 %x, 0",
+                "  ret { i32, i32 } %pair",
+            ].map(str::to_string).to_vec();
+            let functions = crate::fxhash::map_from([("@helper".into(), (signature, callee))]);
+            let result = inline_one(body.clone(), 6, &functions, &mut 0, preserve_cfg)
+                .expect("inline aggregate return").join("\n");
+            assert!(!result.contains("%value"), "removed call result is still used: {result}");
+            assert!(result.contains("extractvalue { i32, i32 } %.inl0.pair, 0"), "{result}");
+            assert!(result.contains("insertvalue { i32, i32 } zeroinitializer, i32 37, 0"), "{result}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod rc7_in_place {
+    use super::*;
+
+    #[test]
+    fn nested_constant_in_place() {
+        let mut line = "%r = phi [2 x i32] [ [i32 3, i32 4], %loop ], [ %other, %loop2 ]".to_string();
+        let expected = line.replace("%loop ]", "%next ]");
+        relabel_phi_preds_in_place(&mut line, "loop", "next");
+        assert_eq!(line, expected);
+    }
+
+    #[test]
+    fn fast_loop_return_uses() {
+        let sig = parse_def_header("define internal i32 @step(i32 %x) {").unwrap();
+        for leaf in [true, false] {
+            let mut callee = vec![String::from("entry:")];
+            if !leaf {
+                callee.extend(["  br label %done", "done:"].map(str::to_string));
+            }
+            callee.extend(["  %ret = add i32 %x, 1", "  ret i32 %ret"].map(str::to_string));
+            let prepared = PreparedCallee::new(&sig, &callee).unwrap();
+            let mut body = ["entry:", "  br label %head", "head:",
+                "  %prev = phi i32 [ 0, %entry ], [ %value, %loop ]",
+                "  %value2 = icmp ult i32 %prev, 42", "  br i1 %value2, label %loop, label %exit",
+                "loop:", "  %value = call i32 @step(i32 %prev)", "  br label %head",
+                "exit:", "  ret i32 %prev"].map(str::to_string).to_vec();
+            inline_one_in_place(&mut body, 7, &prepared, &mut 0, &mut 0, &mut vec![3]).unwrap();
+            let expected_label = if leaf { "loop" } else { ".inl0.cont" };
+            assert!(body[3].contains(&format!("[ %.inl0.ret, %{expected_label} ]")), "{body:?}");
+            assert_eq!(body[4], "  %value2 = icmp ult i32 %prev, 42");
+        }
     }
 }

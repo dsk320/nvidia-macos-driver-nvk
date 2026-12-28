@@ -7,7 +7,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <os/lock.h>
 #include "nvmtl_trace_gate.h"
+#include "nvmtl_buffer_limit.h"
 #include "nvmtl_p010_fence_trace.h"
 #include <stdio.h>
 
@@ -24,6 +26,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  uint32_t reg; /* handle in the live GPU-range registry (nvmtl_live.h), 0 when unregistered */
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost; uint64_t budget_epoch;
+                 void *own_map; size_t own_len;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
@@ -52,6 +55,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
 #define NVMTL_LOAD_ALL 0x3ffu
 typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfmt; uint32_t stex_hi[2];
     void *rpv[4]; uint32_t cfmt;
+    os_unfair_lock variant_lock; /* compile and retire threadgroup variants of this pipeline only */
     void *mod; uint32_t nvar, capvar; struct nvmtl_cvar { uint32_t l[3]; void *pipe; } *var;
     uint32_t vin_mask;
     uint32_t samples;
@@ -65,6 +69,9 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint64_t gmask2[2][4], bmask2[4]; uint32_t gmask2_ok, bmask2_ok;   /* the same with the framebuffer-fetch set (3) left out like the heap (NVMTL_DESC_MASK) */
     uint32_t storage_bias[3];
     uint32_t ag_mask, ag_req; void *ag_src; size_t ag_srcn; void *ag_safe;
+    uint32_t ssbo_mask;
+    os_unfair_lock guard_lock; /* publish alignment fallback pipelines independently of threadgroup variants */
+    void *ssbo_bda; uint8_t ssbo_bda_tried;
     uint64_t shape_identity;
     uint32_t lin;
     uint64_t tbm[2][4]; uint32_t tbany;
@@ -78,6 +85,7 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
     uint8_t layout_shared, compute_no_set1;
+    uint64_t compute_storage_slots[2]; /* actual SPIR-V bindings 480..607, including sampler-specialized pipelines */
 } nvk_pipeline;
 static inline int nvmtl_compute_has_storage_bias(const nvk_pipeline *p)
 {
@@ -212,12 +220,14 @@ uint16_t nvmtl_vk_set_accelerator(mach_port_t accelerator);
 uint16_t nvmtl_vk_vendor(void);
 void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm);
 int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kernel, uint32_t lin);
+__attribute__((visibility("hidden"))) uint64_t nvmtl_vk_max_buffer_bytes(void);
 void nvmtl_vk_pubcaps(uint32_t *color_samples, uint32_t *depth_samples, uint64_t *max_storage_range, uint64_t *linear_align);
 int  nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out);
 enum { NVP_BEGIN, NVP_BUFNEW, NVP_BUFPOOL, NVP_BUFDEL, NVP_HEAP, NVP_SYNCIN, NVP_SYNCOUT, NVP_COPY, NVP_N };
 uint64_t nvmtl_perf_now(void);
 void nvmtl_perf_note(int what, uint64_t t0, uint64_t bytes);
 int  nvmtl_vk_buffer_import_host(void *ptr, size_t size, nvk_buffer *out);
+int  nvmtl_vk_buffer_create_hostpin(size_t size, nvk_buffer *out);
 size_t nvmtl_vk_host_import_align(void);
 #define NVMTL_MAX_GEOMS 256
 typedef struct { void *as; uint64_t addr; size_t size; int instance; } nvk_accel;
@@ -645,7 +655,7 @@ size_t nvmtl_vk_allocated_bytes(void);
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b);
 
 int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
-__attribute__((visibility("hidden"))) int nvmtl_vk_image_create_typed_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int dedicated_target, nvk_image *out);
+__attribute__((visibility("hidden"))) int nvmtl_vk_image_create_typed_target(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, int dedicated_target, int mip_target, nvk_image *out);
 typedef struct { void *mem; void *map; size_t size; uint32_t memtype; int host_visible; uint64_t budget_epoch; } nvk_heap;
 int  nvmtl_vk_heap_create(size_t size, int host_visible, nvk_heap *out);
 void nvmtl_vk_image_parked(nvk_image *i);     /* the image went to a park for reuse (alive, recyclable) */
@@ -659,8 +669,9 @@ int  nvmtl_vk_image_view_create_range_aspect(nvk_image *img, uint32_t vkfmt, int
 int  nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer);
 int  nvmtl_vk_image_read_region_level_layer(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer);
 int  nvmtl_vk_cmd_copy_image_sub(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
-/* Level 0, layer 0, colour: copies with format conversion (an sRGB side is decoded on read and encoded on write). */
+/* The storage image is always a single mip. The other side can be a selected mip and layer range of a larger image. */
 int  nvmtl_vk_cmd_blit_image_2d(nvk_cmdbuf *c, nvk_image *src, nvk_image *dst, uint32_t w, uint32_t h);
+int nvmtl_vk_cmd_blit_storage_twin(nvk_cmdbuf *c, nvk_image *image, uint32_t level, uint32_t slice, nvk_image *twin, int writeback);
 /* 1 when the VkFormat is an 8-bit sRGB colour format. */
 int  nvmtl_vk_srgb_format(uint32_t fmt);
 int  nvmtl_vk_cmd_copy_image_sub3(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32_t ss, uint32_t sx, uint32_t sy, uint32_t sz, nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t dz, uint32_t w, uint32_t h, uint32_t depth);
@@ -688,6 +699,11 @@ int nvmtl_vk_cmd_copy_image(nvk_cmdbuf *c, nvk_image *src, uint32_t sx, uint32_t
                         nvk_image *dst, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 
 void nvmtl_vk_copy_aspect_override(uint32_t aspect, uint32_t bpp);
+int nvmtl_vk_copy_aspect_active(void);
+void nvmtl_vk_cmd_readback_to_host(nvk_cmdbuf *c);
+enum { NVMTL_HALF_TILE_BYTES = 2u << 20 };
+int nvmtl_half_plan(const nvk_image *, uint32_t, uint32_t, uint32_t, uint32_t, const nvk_buffer *, size_t, size_t);
+void nvmtl_half_blit(nvk_cmdbuf *, nvk_image *, uint32_t, uint32_t, uint32_t, uint32_t, nvk_buffer *, size_t, size_t, nvk_buffer *);
 int nvmtl_vk_cmd_copy_buffer_to_image_level_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level, uint32_t layer);
 int nvmtl_vk_cmd_copy_image_to_buffer_level_layer(nvk_cmdbuf *c, nvk_image *img, uint32_t x, uint32_t y, uint32_t w, uint32_t h, nvk_buffer *b, size_t off, uint32_t row_bytes, uint32_t level, uint32_t layer);
 int nvmtl_vk_cmd_copy_buffer_to_image_layer(nvk_cmdbuf *c, nvk_buffer *b, size_t off, uint32_t row_bytes,

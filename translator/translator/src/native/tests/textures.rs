@@ -130,6 +130,104 @@ declare <4 x i32> @air.atomic_fetch_max_explicit_texture_2d.i16.u.v4i32(ptr addr
 !4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<uint, read_write>", !"air.arg_name", !"image"}
 "#;
 
+
+#[test]
+fn texture_atomic_offset_preserves_array_layer_and_value() {
+    // The spatial offset and value have different widths. Check their actual
+    // dataflow, not just SPIR-V validity, which cannot detect a wrong texel.
+    let template = r#"define void @k(<2 x i32> %coord, ptr addrspace(1) %image) {
+ %old = call <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1) %image, <2 x i32> %coord, i32 5, <2 x i32> <i32 1, i32 2>, <4 x i32> <i32 7, i32 0, i32 0, i32 0>, i32 0, i32 3)
+ ret void
+}
+declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d_array.u.v4i32(ptr addrspace(1), <2 x i32>, i32, <2 x i32>, <4 x i32>, i32, i32)
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"coord"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d_array<uint, read_write>", !"air.arg_name", !"image"}
+"#;
+    let id = |op: &Operand| match op {
+        Operand::IdRef(id) => *id,
+        _ => panic!("expected id: {op:?}"),
+    };
+    for (case, offset) in [
+        ("nonzero", Some("<i32 1, i32 2>")),
+        ("zero", Some("zeroinitializer")),
+        ("legacy", None),
+    ] {
+        let ll = match offset {
+            Some(offset) => template.replace("<i32 1, i32 2>", offset),
+            None => template
+                .replace(", <2 x i32> <i32 1, i32 2>", "")
+                .replace("<2 x i32>, i32, <2 x i32>, <4 x i32>",
+                         "<2 x i32>, i32, <4 x i32>"),
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "metal2vulkan_texture_atomic_offset_{}_{case}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
+            .expect("translate array texture atomic");
+        tools::spirv_val_bytes(&spv, &tmp).expect("valid atomic image access");
+        let module = load_bytes(&spv).unwrap();
+        let defs: HashMap<_, _> = module.all_inst_iter()
+            .filter_map(|inst| inst.result_id.map(|id| (id, inst))).collect();
+        let literal = |value: Word| {
+            let inst = defs[&value];
+            assert_eq!(inst.class.opcode, Op::Constant);
+            match inst.operands[0] {
+                Operand::LiteralBit32(n) => n,
+                _ => panic!("expected 32-bit constant"),
+            }
+        };
+        let atomic = module.all_inst_iter().find(|i| i.class.opcode == Op::AtomicUMin).unwrap();
+        let texel = defs[&id(&atomic.operands[0])];
+        assert_eq!(texel.class.opcode, Op::ImageTexelPointer);
+        let coordinate = defs[&id(&texel.operands[1])];
+        assert_eq!(coordinate.class.opcode, Op::CompositeConstruct);
+        assert_eq!(coordinate.operands.len(), 3);
+        assert_eq!(literal(id(&coordinate.operands[2])), 5, "array layer must not be offset");
+        let x = defs[&id(&coordinate.operands[0])];
+        let y = defs[&id(&coordinate.operands[1])];
+        assert_eq!(x.class.opcode, Op::CompositeExtract);
+        assert_eq!(y.class.opcode, Op::CompositeExtract);
+        assert_eq!(x.operands[0], y.operands[0]);
+        assert_eq!(x.operands[1], Operand::LiteralBit32(0));
+        assert_eq!(y.operands[1], Operand::LiteralBit32(1));
+        let xy = defs[&id(&x.operands[0])];
+        if offset.is_some() {
+            assert_eq!(xy.class.opcode, Op::IAdd);
+            let delta = defs[&id(&xy.operands[1])];
+            let components: Vec<_> = if delta.class.opcode == Op::ConstantNull {
+                vec![0, 0]
+            } else {
+                assert_eq!(delta.class.opcode, Op::ConstantComposite);
+                delta.operands.iter().map(|v| literal(id(v))).collect()
+            };
+            assert_eq!(components, if case == "nonzero" { vec![1, 2] } else { vec![0, 0] });
+        } else {
+            assert_eq!(xy.class.opcode, Op::CompositeConstruct, "legacy xy is not offset");
+        }
+        let value = defs[&id(&atomic.operands[3])];
+        assert_eq!(value.class.opcode, Op::CompositeExtract);
+        assert_eq!(value.operands[1], Operand::LiteralBit32(0));
+        let value4 = defs[&id(&value.operands[0])];
+        assert_eq!(literal(id(&value4.operands[0])), 7, "atomic value must not come from offset");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+    let malformed = template
+        .replace("<2 x i32> <i32 1, i32 2>", "<3 x i32> <i32 1, i32 2, i32 3>")
+        .replace("<2 x i32>, i32, <2 x i32>, <4 x i32>",
+                 "<2 x i32>, i32, <3 x i32>, <4 x i32>");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_texture_atomic_bad_offset_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let error = crate::translate_sanitized_native(&malformed, Stage::Kernel, &tmp)
+        .expect_err("a three-lane offset must not be accepted for xy coordinates");
+    assert!(error.contains("coordinate and offset shapes differ"), "{error}");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 #[test]
 fn native_unsigned_texture_fetch_max_uses_scalar_atomic_image_format() {
     let tmp = std::env::temp_dir().join(format!(
@@ -8873,4 +8971,55 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
         tools::spirv_val_bytes(&typed, &tmp).expect("spirv-val");
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn explicit_nearest_integer_cube_uses_direction_and_level_not_image_fetch() {
+    // A reduced depth/stencil-blit helper. The hardware sampler needs the
+    // original float3 direction, including sign, not a 2D texel coordinate.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+@__air_sampler_state = internal addrspace(2) constant i64 -9188470239253749687, align 8
+define <4 x i32> @sample_cube(ptr addrspace(1) %tex, <3 x float> %dir) {
+entry:
+  %s = tail call <4 x i32> @air.sample_texture_cube.u.v4i32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <3 x float> %dir, i1 true, float 2.000000e+00, i32 0)
+  ret <4 x i32> %s
+}
+declare <4 x i32> @air.sample_texture_cube.u.v4i32(ptr addrspace(1), ptr addrspace(2), <3 x float>, i1, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @sample_cube, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5}
+!3 = !{i32 0, !"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texturecube<uint, sample>", !"air.arg_name", !"tex"}
+!5 = !{i32 1, !"air.fragment_input", !"user(locn0)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float3", !"air.arg_name", !"dir"}
+!air.sampler_states = !{!6}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_explicit_integer_cube_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).expect("temporary directory");
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("Cube 0 0 0 1 Unknown"), "{asm}");
+    assert!(!asm.contains("OpImageFetch"), "{asm}");
+    let sample = asm.lines().find(|s| s.contains("OpImageSampleExplicitLod")).expect("sample");
+    assert!(sample.contains("Lod "), "{asm}");
+    let lod = sample.split_whitespace().last().unwrap();
+    assert!(asm.lines().any(|s| s.trim_start().starts_with(&format!("{lod} = OpConstant "))
+        && s.ends_with(" 2")), "{asm}");
+
+    // A linear sampler cannot be used to sample an integer format. Never
+    // silently convert it to nearest. A bias must not be mistaken for level 0.
+    for invalid in [
+        ll.replace("-9188470239253749687", "-9188470239253747127"),
+        ll.replace("i1 true, float 2.", "i1 false, float 2."),
+    ] {
+        let err = crate::translate_sanitized_native(&invalid, Stage::Fragment, &tmp).unwrap_err();
+        assert!(err.contains("unsupported dimension"), "{err}");
+    }
 }

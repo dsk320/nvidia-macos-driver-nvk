@@ -104,6 +104,7 @@ pub(super) struct Emitter {
     function_param_pointees: HashMap<(String, usize), LlType>,
     function_param_nonnull: HashSet<(String, usize)>,
     function_param_nullness: HashSet<(String, usize)>,
+    bounded_null_geps: HashSet<String>,
     direct_param_values: HashSet<String>,
     direct_param_indices: HashMap<String, u32>,
     param_values: HashSet<String>,
@@ -209,6 +210,12 @@ struct SelectedAccessTree {
 #[derive(Clone, Debug)]
 enum SelectedAccessArm {
     Typed { ptr: Word, storage: StorageClass },
+    DeferredByte {
+        value: LlValue,
+        ty: LlType,
+        storage: StorageClass,
+        geps: Vec<(LlType, Vec<TypedValue>)>,
+    },
     Raw(RawBufferOffset),
     Nested(Box<SelectedAccessTree>),
     Null,
@@ -416,6 +423,7 @@ impl Emitter {
             function_param_pointees: HashMap::default(),
             function_param_nonnull: HashSet::default(),
             function_param_nullness: HashSet::default(),
+            bounded_null_geps: HashSet::default(),
             direct_param_values: HashSet::default(),
             direct_param_indices: HashMap::default(),
             param_values: HashSet::default(),
@@ -673,10 +681,17 @@ impl Emitter {
                         let LlValue::Local(argument_name) = &argument.value else {
                             continue;
                         };
+                        let source = if function.params.iter().any(|(n, _)| n == argument_name) {
+                            argument_name.clone()
+                        } else if let Some((base, _)) = Self::helper_byte_gep(function, argument_name) {
+                            base
+                        } else {
+                            continue;
+                        };
                         let Some(caller_index) = function
                             .params
                             .iter()
-                            .position(|(name, _)| name == argument_name)
+                            .position(|(name, _)| name == &source)
                         else {
                             continue;
                         };
@@ -689,6 +704,60 @@ impl Emitter {
             !self.ir.entry_functions.contains(&key.0) && !function_param_nonnull.contains(key)
         });
         Ok(required)
+    }
+
+    // A derived helper argument can be null only if its parent and the
+    // displacement are both zero. Prove that the sum cannot wrap first:
+    // a bound device buffer (or null), plus two bounded positive offsets.
+    // Do not propagate the base flag through arbitrary pointer arithmetic.
+    fn helper_byte_gep(f: &LlFunction, name: &str) -> Option<(String, TypedValue)> {
+        let inst = f.carrier_insts().find(|i| i.result.as_deref() == Some(name))?;
+        let gep = inst.gep().as_deref()?;
+        let LlValue::Local(base) = &gep.base.value else { return None; };
+        if gep.base.ty != LlType::Ptr(1) || gep.source_ty != LlType::Int(8)
+            || gep.indices.len() != 1 || gep.indices[0].ty != LlType::Int(64) {
+            return None;
+        }
+        Some((base.clone(), gep.indices[0].clone()))
+    }
+
+    fn bounded_helper_gep(&self, f: &LlFunction, name: &str) -> bool {
+        let Some((base, off)) = Self::helper_byte_gep(f, name) else { return false; };
+        let Some(p) = f.params.iter().position(|(n, t)| *n == base && *t == LlType::Ptr(1))
+            else { return false; };
+        if !self.function_param_nullness.contains(&(f.name.clone(), p)) { return false; }
+        let small = |v: &TypedValue| const_index_i64(v).is_some_and(|x| (0..=0x7fffffff).contains(&x));
+        let oi = f.params.iter().position(|(n,t)| *t == LlType::Int(64) &&
+            matches!(&off.value, LlValue::Local(local) if local == n));
+        if oi.is_none() && !small(&off) { return false; }
+        let mut seen = false;
+        for caller in &self.ir.functions {
+            for inst in caller.carrier_insts() {
+                let Some(call) = inst.call() else { continue; };
+                if call.callee != f.name { continue; }
+                if !self.ir.entry_functions.contains(&caller.name) || call.args.len() != f.params.len() {
+                    return false;
+                }
+                seen = true;
+                let bound = |n: &str| caller.params.iter().any(|(v,t)| v == n && *t == LlType::Ptr(1));
+                match &call.args[p].value {
+                    LlValue::Zero => (),
+                    LlValue::Local(n) if bound(n) => (),
+                    LlValue::Local(n) if Self::helper_byte_gep(caller,n)
+                        .is_some_and(|(b,delta)| bound(&b) && small(&delta)) => (),
+                    _ => return false,
+                }
+                if let Some(i) = oi {
+                    if small(&call.args[i]) { continue; }
+                    let LlValue::Local(n) = &call.args[i].value else { return false; };
+                    if !caller.carrier_insts().any(|v| v.result.as_ref()==Some(n) && v.opcode=="and" &&
+                        v.operands.iter().filter_map(|v| v.as_typed_value()).any(|v| small(&v))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        seen
     }
 
     fn local_call_arg_nonnull_values(

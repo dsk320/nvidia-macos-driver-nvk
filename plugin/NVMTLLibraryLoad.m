@@ -7,6 +7,7 @@
 #include <xlocale.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <mach-o/dyld.h>
 #include <dirent.h>
 #import "NVMTLObjects.h"
 #include <dlfcn.h>
@@ -233,7 +234,10 @@ static NSString *nvmtl_aircache_dir(void) {
             [c addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/aircache"]];
         }
         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/aircache"];
-        [c addObject:tmp];
+        // Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
+        NSString *tmpitems = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/aircache"];
+        if (tmpitems) [c addObject:tmpitems];
+        if (tmp) [c addObject:tmp];
         for (NSString *d in c) if (nvmtl_dir_writable(d)) { dir = d; return; }
         dir = tmp;   // nothing takes a write: the stores fail and are counted, as before
     });
@@ -256,6 +260,8 @@ static NSString *nvmtl_failed_air_dir(void) {
             [c addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/failed-air"]];
             [c addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/failed-air"]];
         }
+        NSString *tmpitems = [NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems/nvmtl/failed-air"];
+        if (tmpitems) [c addObject:tmpitems];
         for (NSString *d in c) if (nvmtl_dir_writable(d)) { dir = d; return; }
     });
     return dir;
@@ -475,10 +481,16 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
 // translated its shaders again. The process's own temporary folder is always writable inside its sandbox.
 static BOOL nvmtl_dir_writable(NSString *d) {
     if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
-    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
-    const BOOL ok = [[NSData data] writeToFile:probe options:0 error:nil];
-    if (ok) unlink(probe.fileSystemRepresentation);
-    return ok;
+    // A successful mkdir/access is insufficient for per-file sandbox rules.
+    // An exclusive scratch file must not clobber an existing cache entry.
+    char probe[PATH_MAX];
+    NSString *path = [d stringByAppendingPathComponent:@".probe-XXXXXX"];
+    if (![path getFileSystemRepresentation:probe maxLength:sizeof probe]) return NO;
+    int fd = mkstemp(probe);
+    if (fd < 0) return NO;
+    const BOOL ok = write(fd, "x", 1) == 1;
+    const BOOL closed = close(fd) == 0;
+    return unlink(probe) == 0 && closed && ok;
 }
 // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
 // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
@@ -528,6 +540,7 @@ static NSString *nvmtl_spvcache_dir(void) {
     dispatch_once(&once, ^{
         NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
+        NSString *tmpitems = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/spvcache"];   // the folder Chromium's GPU sandbox allows
         // WindowServer's sandbox allows writes only inside its own named folders (…/C/WindowServer, …/T/WindowServer):
         // both folders above refused it, so it translated every CoreAnimation shader again on each boot (N-89, Tahoe).
         NSString *own = nil;
@@ -535,6 +548,7 @@ static NSString *nvmtl_spvcache_dir(void) {
           if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/spvcache"]; }
         if (nvmtl_dir_writable(beside)) { dir = beside; nvlog("spvcache: caching in %s", beside.UTF8String); }
         else if (nvmtl_dir_writable(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
+        else if (nvmtl_dir_writable(tmpitems)) { dir = tmpitems; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmpitems.UTF8String); }
         else if (nvmtl_dir_writable(tmp)) { dir = tmp; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmp.UTF8String); }
         else nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp.UTF8String);
     });
@@ -1730,11 +1744,27 @@ static void nvmtl_fc_dump(const char *dd, NSString *ll, NSString *stage, const u
 // translation each. OFF by default: the module keeps the branches the values decide, so a variant whose constants would
 // have folded the module small in a translation of its own comes out larger here; whether that costs more in the GPU
 // compiler than the translation saved has to be measured on a card.
+// Waterfox and Firefox render through OpenGL, and the specialization-constant module misrenders there (black rectangles,
+// corrupted text, flicker), so the switch is ignored in processes that load libmozglue; other processes keep it.
+static BOOL nvmtl_fc_spec_foreign(void)
+{
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (n && strstr(n, "libmozglue")) return YES;
+    }
+    return NO;
+}
 static BOOL nvmtl_fc_spec_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_FC_SPEC"); on = e && e[0] == '1';
-                  nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s)", on ? "on" : "off", e ?: "unset"); }
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_FC_SPEC");
+        const BOOL requested = e && e[0] == '1';
+        const BOOL foreign = requested && nvmtl_fc_spec_foreign();
+        on = requested && !foreign;
+        nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s%s)", on ? "on" : "off", e ?: "unset", foreign ? ", ignored: libmozglue loaded" : "");
+    });
     return on;
 }
 // The specialization-constant module of an AIR function and the table of its constants, from memory, from the cache
@@ -1857,6 +1887,8 @@ static NSString *nvmtl_fcwarm_air_hex(NVMTLAirDigest *ad) {
 static os_unfair_lock gFcWarmLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet<NSString *> *gFcWarmRecorded;          // "<airhex> <base64 key>" lines in the file
 static NSMutableSet<NSString *> *gFcWarmKicked;            // AIR digests this process has warmed
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gFcWarmDeferred;
+static NSMutableDictionary<NSString *, dispatch_group_t> *gFcLive;
 @interface NVMTLFcWarmJob : NSObject {
 @public NSString *path, *ll, *stage; NSMutableData *packed; size_t n;
     dispatch_group_t group; BOOL started;
@@ -1952,32 +1984,42 @@ static void nvmtl_fcwarm_start_locked(void) {
 }
 // The caller's own set stays on its foreground path. Retain at most eight pending jobs and two running workers across
 // all AIR modules. The existing record-file bound also bounds the set of modules considered in one process.
-static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) {
+static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine, BOOL resumeFixedFrag) {
     NSString *file = nvmtl_fcwarm_records_path();
     if (!file || !ad || !nvmtl_fcwarm_on()) return;
     NSString *hex = nvmtl_fcwarm_air_hex(ad);
-    NSMutableArray<NSData *> *keys = [NSMutableArray array];
+    NSArray<NSString *> *lines = nil;
     os_unfair_lock_lock(&gFcWarmLock);
     nvmtl_fcwarm_load_locked(file);
-    const BOOL first = ![gFcWarmKicked containsObject:hex];
-    if (first) {
+    if (![gFcWarmKicked containsObject:hex]) {
         if (gFcWarmKicked.count < NVMTL_FCWARM_MAX_RECORDS) [gFcWarmKicked addObject:hex];
-        for (NSString *line in gFcWarmRecorded) {
-            if (![line hasPrefix:hex]) continue;
-            NSData *key = [[NSData alloc] initWithBase64EncodedString:[line substringFromIndex:65] options:0];
-            if (key && key.length <= (64u << 10)) [keys addObject:key];
-        }
+        NSMutableArray *matches = [NSMutableArray array];
+        for (NSString *line in gFcWarmRecorded)
+            if ([line hasPrefix:hex]) [matches addObject:line];
+        lines = matches;
+    } else if (resumeFixedFrag && gFcWarmPending.count < NVMTL_FCWARM_MAX_QUEUED) {
+        lines = gFcWarmDeferred[hex];
+        [gFcWarmDeferred removeObjectForKey:hex];
     }
     os_unfair_lock_unlock(&gFcWarmLock);
     unsigned queued = 0;
-    for (NSData *key in keys) {
+    for (NSUInteger i = 0; i < lines.count; ++i) {
+        NSData *key = [[NSData alloc] initWithBase64EncodedString:[lines[i] substringFromIndex:65] options:0];
+        if (!key || key.length > (64u << 10)) continue;
         NSString *path = nvmtl_spvcache_path_air(ad, key, @"fc1");
         if (!path || [path isEqualToString:mine] || [[NSFileManager defaultManager] fileExistsAtPath:path]) continue;
         NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
         if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
         os_unfair_lock_lock(&gFcWarmLock);
-        if (gFcWarmPending.count >= NVMTL_FCWARM_MAX_QUEUED) { os_unfair_lock_unlock(&gFcWarmLock); break; }
-        if (!gFcWarmInFlight[path]) {
+        if (gFcWarmPending.count >= NVMTL_FCWARM_MAX_QUEUED) {
+            if (resumeFixedFrag && [gFcWarmKicked containsObject:hex]) {
+                if (!gFcWarmDeferred) gFcWarmDeferred = [NSMutableDictionary dictionary];
+                gFcWarmDeferred[hex] = [lines subarrayWithRange:NSMakeRange(i, lines.count - i)];
+            }
+            os_unfair_lock_unlock(&gFcWarmLock);
+            break;
+        }
+        if (!gFcWarmInFlight[path] && !gFcLive[path]) {
             NVMTLFcWarmJob *j = [NVMTLFcWarmJob new];
             j->path = path; j->ll = ll; j->stage = stage; j->packed = packed; j->n = n;
             j->group = dispatch_group_create(); dispatch_group_enter(j->group);
@@ -1991,7 +2033,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) 
 // Queued work is withdrawn atomically so the foreground caller compiles immediately. A running job gets only a two-ms
 // chance to finish; a slower one may finish independently while the foreground compiles. Cache publication is atomic
 // and uses the same exact key/input, so latency never depends on draining the speculative queue.
-static BOOL nvmtl_fcwarm_join(NSString *path) {
+static BOOL nvmtl_fcwarm_join(NSString *path, dispatch_time_t deadline) {
     if (!path || !nvmtl_fcwarm_on()) return NO;
     os_unfair_lock_lock(&gFcWarmLock);
     NVMTLFcWarmJob *j = gFcWarmInFlight[path];
@@ -2003,7 +2045,27 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
     }
     os_unfair_lock_unlock(&gFcWarmLock);
     if (!j) return NO;
-    return dispatch_group_wait(j->group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_MS * NSEC_PER_MSEC)) == 0;
+    return dispatch_group_wait(j->group, deadline) == 0;
+}
+
+static dispatch_group_t nvmtl_fc_live_begin(NSString *key, dispatch_time_t deadline) {
+    os_unfair_lock_lock(&gFcWarmLock);
+    if (!gFcLive) gFcLive = [NSMutableDictionary dictionary];
+    dispatch_group_t other = gFcLive[key], mine = nil;
+    if (!other) {
+        mine = dispatch_group_create();
+        dispatch_group_enter(mine);
+        gFcLive[key] = mine;
+    }
+    os_unfair_lock_unlock(&gFcWarmLock);
+    if (other) dispatch_group_wait(other, deadline);
+    return mine;
+}
+static void nvmtl_fc_live_end(NSString *key, dispatch_group_t mine) {
+    os_unfair_lock_lock(&gFcWarmLock);
+    [gFcLive removeObjectForKey:key];
+    os_unfair_lock_unlock(&gFcWarmLock);
+    dispatch_group_leave(mine);
 }
 
 NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
@@ -2023,7 +2085,8 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
     if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }   // keep the trimmer's age order (off the caller)
     if (fcCacheOn && path) hit = nvmtl_cache_read(path);
-    if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path)) hit = nvmtl_cache_read(path);
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_MS * NSEC_PER_MSEC);
+    if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path, deadline)) hit = nvmtl_cache_read(path);
     uint32_t magic = 0;
     if (hit.length >= 20 && hit.length % 4 == 0) {
         memcpy(&magic, hit.bytes, 4);
@@ -2037,24 +2100,33 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
             return hit;
         }
     }
-    if (fcCacheOn) nvmtl_fcwarm_kick(ll, airDigest, path);
-    gFcMiss++;
-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
-        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
-        nvmtl_fcwarm_record(airDigest, json);
-    if (result) {
-        if (path) {
-            NSData *stored = [result copy]; NSString *file = [path copy];
-            nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
+    dispatch_group_t mine = fcCacheOn && memoKey ? nvmtl_fc_live_begin(memoKey, deadline) : nil;
+    @try {
+        if (fcCacheOn && memoKey) {
+            hit = [nvmtl_memo() objectForKey:memoKey];
+            if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }
         }
-        if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
-        nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
-              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
-              gFcHit, gFcMiss, gFcStored);
+        if (mine) nvmtl_fcwarm_kick(ll, airDigest, path, [stage isEqualToString:@"fragment"] && [name hasPrefix:@"fixed_frag"]);
+        gFcMiss++;
+        NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+        if (fcCacheOn && memoKey && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+        if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
+            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
+            nvmtl_fcwarm_record(airDigest, json);
+        if (result) {
+            if (path) {
+                NSData *stored = [result copy]; NSString *file = [path copy];
+                nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
+            }
+            nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+                  (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+                  gFcHit, gFcMiss, gFcStored);
+        }
+        nvmtl_fc_note_lookup();
+        return result;
+    } @finally {
+        if (mine) nvmtl_fc_live_end(memoKey, mine);
     }
-    nvmtl_fc_note_lookup();
-    return result;
 }
 
 static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *stage,

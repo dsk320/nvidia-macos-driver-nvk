@@ -14,6 +14,24 @@ static inline unsigned nvrmBootRetryDelayMs(unsigned attempt)
 {
     return attempt < kNvrmBootRetries ? 3000u : 0u;
 }
+template <class Try, class Sleep, class Expired>
+static inline bool nvrmTryUntil(Try attempt, Sleep pause, unsigned remaining, unsigned step, Expired expired)
+{
+    if (!step) step = 1;
+    for (;;) {
+        if (expired()) return false;
+        if (attempt()) return true;
+        if (!remaining || expired()) return false;
+        const unsigned delay = step < remaining ? step : remaining;
+        pause(delay);
+        remaining -= delay;
+    }
+}
+template <class Try, class Sleep>
+static inline bool nvrmTryUntil(Try attempt, Sleep pause, unsigned remaining, unsigned step)
+{
+    return nvrmTryUntil(attempt, pause, remaining, step, [] { return false; });
+}
 static inline bool nvrmCheckedPitch(unsigned width, unsigned alignment, unsigned *out)
 {
     if (!out || !width || !alignment || (alignment & (alignment - 1))) return false;
@@ -26,6 +44,13 @@ static inline bool nvrmCheckedPitch(unsigned width, unsigned alignment, unsigned
 static inline bool nvrmKmsRasterValid(unsigned width, unsigned height)
 {
     return width && height && width <= 0xffffu && height <= 0xffffu;
+}
+static inline bool nvrmKeepFrontSurface(bool enabled, bool presented, bool home,
+                                        unsigned oldWidth, unsigned oldHeight, unsigned width, unsigned height,
+                                        unsigned oldTransform, unsigned transform)
+{
+    return enabled && presented && !home && nvrmKmsRasterValid(width, height) &&
+        oldWidth == width && oldHeight == height && oldTransform == transform;
 }
 static inline unsigned long long nvrmApertureBytes(unsigned pitch, unsigned height,
                                                   unsigned long long owned)
@@ -157,4 +182,42 @@ static inline NvrmSurAction nvrmSurroundNext(bool formed, bool degraded, unsigne
     if (formed && up < total) return kSurDegrade;
     if (degraded && total >= 2 && up == total) return kSurReform;
     return kSurNone;
+}
+
+struct NvrmScalerLimits {
+    unsigned surfaceWidth, surfaceHeight;
+    unsigned long long pixelsPerSecond;
+};
+
+static inline unsigned long long nvrmScalerRateLimit(unsigned mpps)
+{
+    return mpps >= 1000 && mpps <= 100000 ? mpps * 1000000ull : 0;
+}
+
+static inline unsigned long long nvrmScalerLoadMilliHz(unsigned rasterW, unsigned rasterH, unsigned surfaceW,
+                                                      unsigned surfaceH, unsigned milliHz)
+{
+    if (!nvrmKmsRasterValid(rasterW, rasterH) || !nvrmKmsRasterValid(surfaceW, surfaceH)) return 0;
+    const unsigned long long raster = (unsigned long long)rasterW * rasterH;
+    const unsigned long long surface = (unsigned long long)surfaceW * surfaceH;
+    const unsigned long long product = (raster > surface ? raster : surface) * milliHz;
+    return product / 1000 + (product % 1000 != 0);
+}
+
+static inline const char *nvrmScaledSurfaceIssue(const NvrmScalerLimits &limits, unsigned long long bytes,
+                                                unsigned align, unsigned rasterW, unsigned rasterH, unsigned surfaceW,
+                                                unsigned surfaceH, unsigned milliHz)
+{
+    if (surfaceW == rasterW && surfaceH == rasterH) return nullptr;
+    if (!nvrmKmsRasterValid(rasterW, rasterH) || !nvrmKmsRasterValid(surfaceW, surfaceH))
+        return "invalid scaled geometry";
+    if ((limits.surfaceWidth && surfaceW > limits.surfaceWidth) ||
+        (limits.surfaceHeight && surfaceH > limits.surfaceHeight)) return "beyond NVKMS surface dimensions";
+    unsigned pitch = 0;
+    if (!nvrmCheckedPitch(surfaceW, align, &pitch)) return "invalid scaled pitch";
+    if (bytes && (unsigned long long)pitch * surfaceH > bytes) return "scaled pitch exceeds scanout allocation";
+    if (limits.pixelsPerSecond &&
+        nvrmScalerLoadMilliHz(rasterW, rasterH, surfaceW, surfaceH, milliHz) > limits.pixelsPerSecond)
+        return "beyond configured scaler pixel rate";
+    return nullptr;
 }

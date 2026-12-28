@@ -4483,7 +4483,7 @@ entry:
             .iter()
             .flat_map(|func| &func.blocks)
             .flat_map(|block| &block.instructions)
-            .any(|inst| inst.class.opcode == Op::Select
+            .any(|inst| matches!(inst.class.opcode, Op::Select | Op::Phi)
                 && inst
                     .result_type
                     .is_some_and(|ty| is_unsigned_int_vector(&module, ty, 16, 4))),
@@ -9424,6 +9424,54 @@ entry:
 }
 
 #[test]
+fn native_nullable_selected_float_gep_on_char_buffer_scales_byte_offset() {
+    let ll = r#"
+target triple = "air64_v28-apple-macosx26.7.0"
+
+define void @kernel_soft_max_min(ptr addrspace(1) %src0, ptr addrspace(1) %src2, ptr addrspace(1) %dst, i32 %i02) {
+entry:
+  %conv2 = sext i32 %i02 to i64
+  %cmp.not = icmp eq ptr addrspace(1) %src2, %src0
+  %p2 = bitcast ptr addrspace(1) %src2 to ptr addrspace(1)
+  %cond = select i1 %cmp.not, ptr addrspace(1) null, ptr addrspace(1) %p2
+  %tobool = icmp ne ptr addrspace(1) %cond, null
+  br i1 %tobool, label %has_sink, label %done
+
+has_sink:
+  %arrayidx = getelementptr inbounds float, ptr addrspace(1) %cond, i64 %conv2
+  %v = load float, ptr addrspace(1) %arrayidx, align 4
+  br label %done
+
+done:
+  %out = phi float [ %v, %has_sink ], [ 0.000000e+00, %entry ]
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %conv2
+  store float %out, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_soft_max_min, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src2"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("translate");
+    let post = disassemble(&spv).expect("post");
+    assert!(
+        post.contains("OpIMul"),
+        "must scale float index on char* buffer by 4:\n{post}"
+    );
+}
+
+#[test]
 fn native_selected_raw_byte_pointer_half_store_keeps_raw_offset() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
@@ -12047,6 +12095,109 @@ merge:
 }
 
 #[test]
+fn native_multi_root_raw_pointer_phi_reads_both_buffers_in_guarded_branches() {
+    // Models llama.cpp's kernel_concat: two raw device buffers (src0, src1) merged via a
+    // pointer phi before loading as float and storing into dst.
+    let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+
+define void @kernel_concat(ptr addrspace(1) %src0, ptr addrspace(1) %src1, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %cond = icmp ult i32 %tid, 16
+  br i1 %cond, label %from0, label %from1
+
+from0:
+  %off0 = shl i32 %tid, 2
+  %off0_64 = zext i32 %off0 to i64
+  %p0 = getelementptr inbounds i8, ptr addrspace(1) %src0, i64 %off0_64
+  br label %merge
+
+from1:
+  %sub = sub i32 %tid, 16
+  %off1 = shl i32 %sub, 2
+  %off1_64 = zext i32 %off1 to i64
+  %p1 = getelementptr inbounds i8, ptr addrspace(1) %src1, i64 %off1_64
+  br label %merge
+
+merge:
+  %x = phi ptr addrspace(1) [ %p0, %from0 ], [ %p1, %from1 ]
+  %val = load float, ptr addrspace(1) %x, align 4
+  %dst_off = shl i32 %tid, 2
+  %dst_off_64 = zext i32 %dst_off to i64
+  %dp = getelementptr inbounds i8, ptr addrspace(1) %dst, i64 %dst_off_64
+  store float %val, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_concat, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src1"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("kernel_concat multi-root raw pointer phi must translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.contains("OpDecorate") && asm.contains("Binding 0") && asm.contains("Binding 1"),
+        "both src0 and src1 bindings must be referenced, not collapsed to a Private zero dummy:\n{asm}"
+    );
+    assert!(
+        !asm.contains("OpVariable %_ptr_Private_"),
+        "multi-root raw phi must not synthesize a Private zero placeholder:\n{asm}"
+    );
+}
+
+#[test]
+fn native_multi_root_raw_pointer_select_and_chained_gep() {
+    let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+
+define void @kernel_concat_select(ptr addrspace(1) %src0, ptr addrspace(1) %src1, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %cond = icmp ult i32 %tid, 16
+  %off = shl i32 %tid, 2
+  %off64 = zext i32 %off to i64
+  %p0 = getelementptr inbounds i8, ptr addrspace(1) %src0, i64 %off64
+  %p1 = getelementptr inbounds i8, ptr addrspace(1) %src1, i64 %off64
+  %sel = select i1 %cond, ptr addrspace(1) %p0, ptr addrspace(1) %p1
+  %shifted = getelementptr inbounds i8, ptr addrspace(1) %sel, i64 4
+  %val = load float, ptr addrspace(1) %shifted, align 4
+  %dp = getelementptr inbounds i8, ptr addrspace(1) %dst, i64 %off64
+  store float %val, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @kernel_concat_select, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"src1"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"char", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("multi-root raw pointer select must translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        !asm.contains("OpVariable %_ptr_Private_"),
+        "multi-root raw select must not collapse to a Private zero dummy:\n{asm}"
+    );
+}
+
+#[test]
 fn native_raw_pointer_phi_admits_a_null_arm() {
     let ll = include_str!("../../../validation/fixtures/public/kernel_nullable_branch_cursor.ll");
     let tmp = std::env::temp_dir().join(format!(
@@ -14546,3 +14697,46 @@ declare { i32, float, i32, i32, i8 addrspace(1)*, i32, i32, <2 x float>, i1 } @a
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
+
+#[test]
+fn native_ptr_access_chain_contract_on_struct_buffer_and_function_alloca() {
+    let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+
+define void @k(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %tid) {
+entry:
+  %scratch = alloca [4 x float], align 4
+  %s0 = getelementptr inbounds [4 x float], ptr %scratch, i32 0, i32 0
+  store float 1.0, ptr %s0, align 4
+  %s1 = getelementptr inbounds [4 x float], ptr %scratch, i32 0, i32 1
+  store float 2.0, ptr %s1, align 4
+  %c = icmp eq i32 %tid, 0
+  %psel = select i1 %c, ptr %s0, ptr %s1
+  %lv = load float, ptr %psel, align 4
+  %idx64 = zext i32 %tid to i64
+  %sp = getelementptr inbounds float, ptr addrspace(1) %src, i64 %idx64
+  %sv = load float, ptr addrspace(1) %sp, align 4
+  %sum = fadd float %lv, %sv
+  %dp = getelementptr inbounds float, ptr addrspace(1) %dst, i64 %idx64
+  store float %sum, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"src"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+"#;
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        ll,
+        Stage::Kernel,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("Function alloca select with provenance and StorageBuffer GEP must translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpStore"), "{asm}");
+}
+

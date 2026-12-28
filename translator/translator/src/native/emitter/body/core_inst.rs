@@ -200,6 +200,24 @@ impl Emitter {
                         };
                         let name = name.clone();
                         self.emit_gep_result(&name, &gep, instructions)?;
+                        if self.bounded_null_geps.contains(&name) {
+                            let LlValue::Local(base) = &gep.base.value else {
+                                return Err("native emitter: derived helper base changed".into());
+                            };
+                            let flag = self.pointer_nullness.get(base).copied()
+                                .ok_or_else(|| format!("missing helper base flag for {name}"))?;
+                            let offset = &gep.indices[0];
+                            let id = self.value_id_in(&offset.value, &offset.ty, instructions)?;
+                            let zero = self.const_int(64, 0)?;
+                            let boolean = self.type_id(&LlType::Bool)?;
+                            let eq = self.fresh();
+                            instructions.push(Self::inst(Op::IEqual, Some(boolean), Some(eq),
+                                vec![Operand::IdRef(id), Operand::IdRef(zero)]));
+                            let derived = self.fresh();
+                            instructions.push(Self::inst(Op::LogicalAnd, Some(boolean), Some(derived),
+                                vec![Operand::IdRef(flag), Operand::IdRef(eq)]));
+                            self.record_pointer_nullness(name, derived);
+                        }
                         return Ok(());
                     }
                 }
@@ -538,6 +556,12 @@ impl Emitter {
         self.inline_parameter_substitutions
             .push((placeholder_id, argument_id));
         self.direct_param_values.insert(name.to_string());
+        if let LlValue::Local(source) = &argument.value {
+            if let Some(&param_index) = self.direct_param_indices.get(source) {
+                self.direct_param_indices
+                    .insert(name.to_string(), param_index);
+            }
+        }
         self.param_values.insert(name.to_string());
         if self.bda_device_pointers {
             if let LlValue::Local(source) = &argument.value {
@@ -1618,36 +1642,21 @@ impl Emitter {
         if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             let object_ty = self.resolve_type(&object.ty)?;
-            if self.bda_device_pointers && pointee == LlType::Int(64) && object_ty == LlType::Ptr(1)
+            if self.bda_device_pointers
+                && pointee == LlType::Int(64)
+                && matches!(object_ty, LlType::Ptr(1 | 2))
             {
-                if let LlValue::Local(object_name) = &object.value {
-                    let address = if let Some(address) =
-                        self.bda_direct_addresses.get(object_name).copied()
-                    {
-                        Some(address)
-                    } else if let Some(raw) = self.raw_offsets.get(object_name).cloned() {
-                        raw.device_addr_base
-                            .map(|_| self.materialize_device_address(&raw, instructions))
-                            .transpose()?
-                    } else if self.direct_param_indices.contains_key(object_name) {
-                        let (low, high) =
-                            self.emit_direct_buffer_address_payload(object_name, instructions)?;
-                        self.pointer_payload_words
-                            .insert(object_name.clone(), (low, high));
-                        Some(self.combine_pointer_payload_words(low, high, instructions)?)
-                    } else {
-                        None
-                    };
-                    if let Some(address) = address {
-                        let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-                        instructions.push(Self::inst(
-                            Op::Store,
-                            None,
-                            None,
-                            vec![Operand::IdRef(pointer), Operand::IdRef(address)],
-                        ));
-                        return Ok(());
-                    }
+                if let Some(address) =
+                    self.materialize_bda_pointer_address(&object.value, instructions)?
+                {
+                    let pointer = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+                    instructions.push(Self::inst(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(pointer), Operand::IdRef(address)],
+                    ));
+                    return Ok(());
                 }
             }
             if self.emit_mismatched_store(
@@ -1850,8 +1859,14 @@ impl Emitter {
                 }
                 if let Some(tree) = self.selected_access_trees.get(src_name).cloned() {
                     self.selected_access_trees.insert(name.clone(), tree);
+                    if let Some(storage) = self.pointer_storage.get(src_name).copied() {
+                        self.pointer_storage.insert(name.clone(), storage);
+                    }
                     if let Some(pointee) = self.pointer_pointees.get(src_name).cloned() {
                         self.pointer_pointees.insert(name.clone(), pointee);
+                    }
+                    if let Some(is_null) = self.pointer_nullness.get(src_name).copied() {
+                        self.record_pointer_nullness(name.clone(), is_null);
                     }
                     if self.param_values.contains(src_name) {
                         self.param_values.insert(name.clone());

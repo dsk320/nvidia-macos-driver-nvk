@@ -52,7 +52,7 @@ fixture = r'''
 typedef struct __IOSurface { unsigned seed, format, planes; unsigned char cpu[4]; } Surface;
 typedef int IOReturn;
 enum { kIOSurfaceLockReadOnly = 1 };
-typedef struct { unsigned w,h,bpp; unsigned char gpu[4]; void *img; } Image;
+typedef struct { unsigned w,h,bpp; unsigned char gpu[4]; void *img; unsigned linear, layout, is_surface; } Image;
 typedef struct { BOOL imported; } HostPages;
 static BOOL hostPagesAvailable;
 static size_t nvmtl_vk_host_import_align(void) { return 1; }
@@ -123,7 +123,7 @@ static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row,
     cache->imported=YES; return nvmtl_vk_image_read(q,img,base,row);
 }
 @interface NVMTLTexture : NSObject {
-@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced;
+@public NVMTLTexture *_parent, *_biplanarCompanion; unsigned _fbo, _fmt, _usage; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced;
     HostPages _hostPages;
     uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i, _surfaceLinear; void *_q;
 }
@@ -149,6 +149,17 @@ static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOO
         const char *route, const char *stage) {
     (void)texture; (void)seed; (void)pair; (void)route; (void)stage;
 }
+// The publication tests use a CPU-backed 1x1 BGRA surface. Stub only the
+// newer upload protocol, keeping the synchronous path and all four checks.
+enum { MTLPixelFormatBGRA8Unorm=80, MTLPixelFormatBGRA8Unorm_sRGB=81,
+       MTLTextureUsageShaderRead=1, NVMTL_SURFACE_UPLOAD_QUEUED=0,
+       NVMTL_SURFACE_UPLOAD_FALLBACK=1 };
+typedef Image nvk_image;
+static unsigned IOSurfaceGetWidth(IOSurfaceRef s) { return 1; }
+static unsigned IOSurfaceGetHeight(IOSurfaceRef s) { return 1; }
+static unsigned IOSurfaceGetBytesPerElement(IOSurfaceRef s) { return 4; }
+#define nvmtl_vk_image_upload_barrier(x) ((void)0)
+#define nvmtl_vk_image_write_host_planes_async(...) NVMTL_SURFACE_UPLOAD_FALLBACK
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceCopyable { return YES; }
 '''

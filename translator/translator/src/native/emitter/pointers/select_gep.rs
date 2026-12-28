@@ -13,6 +13,39 @@ impl Emitter {
             return Ok(false);
         };
         let pointee = gep_pointee(source_ty, indices)?;
+        // Adapted from #524 T4. A byte table may be selected *before*
+        // indexing. Do not even form the unchosen inbounds access chain.
+        // Leave typed reinterpretations, local pointers and same-root raw
+        // offsets on their existing paths.
+        if addrspace == 1 && *source_ty == LlType::Int(8) && indices.len() == 1 {
+            if let (LlValue::Local(a), LlValue::Local(b)) =
+                (&selected.true_value, &selected.false_value)
+            {
+                let storage = self.pointer_storage_for(&selected.true_value, addrspace)?;
+                if a != b && matches!(storage, StorageClass::StorageBuffer | StorageClass::UniformConstant)
+                    && self.pointer_storage_for(&selected.false_value, addrspace)? == storage
+                    && self.tir_use_pointees.get(name) == Some(&LlType::Int(8))
+                    && !self.raw_offsets.contains_key(a) && !self.raw_offsets.contains_key(b)
+                    && !self.selected_value_has_access_tree(&selected.true_value)
+                    && !self.selected_value_has_access_tree(&selected.false_value)
+                {
+                    let arm = |value: &LlValue| SelectedAccessArm::DeferredByte {
+                        value: value.clone(),
+                        ty: selected.ty.clone(),
+                        storage,
+                        geps: vec![(source_ty.clone(), indices.to_vec())],
+                    };
+                    self.selected_access_trees.insert(name.to_string(), SelectedAccessTree {
+                        cond: selected.cond,
+                        true_arm: arm(&selected.true_value),
+                        false_arm: arm(&selected.false_value),
+                        pointee: pointee.clone(),
+                    });
+                    self.pointer_pointees.insert(name.to_string(), pointee);
+                    return Ok(true);
+                }
+            }
+        }
         let nullable_raw = match (&selected.true_value, &selected.false_value) {
             (LlValue::Zero, LlValue::Local(local)) | (LlValue::Local(local), LlValue::Zero) => {
                 self.raw_offsets.contains_key(local)
@@ -315,7 +348,9 @@ impl Emitter {
         indices: &[TypedValue],
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !types_compatible(&self.resolve_type(&tree.pointee)?, source_ty) {
+        if !super::raw_select::selected_access_tree_is_all_raw(tree)
+            && !types_compatible(&self.resolve_type(&tree.pointee)?, source_ty)
+        {
             return Ok(false);
         }
         let tree = self.apply_selected_access_tree_gep(tree, source_ty, indices, instructions)?;
@@ -378,6 +413,13 @@ impl Emitter {
                 Ok(SelectedAccessArm::Typed {
                     ptr,
                     storage: *storage,
+                })
+            }
+            SelectedAccessArm::DeferredByte { value, ty, storage, geps } => {
+                let mut geps = geps.clone();
+                geps.push((source_ty.clone(), indices.to_vec()));
+                Ok(SelectedAccessArm::DeferredByte {
+                    value: value.clone(), ty: ty.clone(), storage: *storage, geps,
                 })
             }
             SelectedAccessArm::Raw(raw) => Ok(SelectedAccessArm::Raw(self.apply_raw_gep(
@@ -597,21 +639,74 @@ impl Emitter {
             self.raw_buffer_layout_required = true;
             return Err("native emitter: nullable selected GEP requires a proven source layout; use raw byte-offset construction".into());
         }
-        self.emit_selected_pointer_access_chain_from_concrete_arm(
-            result,
-            ptr_type,
-            concrete_value,
-            &selected.ty,
-            source_ty,
-            indices,
-            instructions,
-        )?;
+        let (root, fact_source_ty, fact_indices) = self
+            .emit_selected_pointer_access_chain_from_concrete_arm(
+                result,
+                ptr_type,
+                concrete_value,
+                &selected.ty,
+                source_ty,
+                indices,
+                instructions,
+            )?;
         self.pointer_storage.insert(name.to_string(), storage);
         self.pointer_pointees
             .insert(name.to_string(), pointee.clone());
         if let Some(is_null) = self.selected_pointer_nullness_id(selected, instructions)? {
             self.record_pointer_nullness(name.to_string(), is_null);
         }
+        let addrspace = match self.resolve_type(&selected.ty)? {
+            LlType::Ptr(addrspace) => addrspace,
+            _ => 1,
+        };
+        let raw = self.apply_raw_gep(
+            RawBufferOffset::root(String::new(), addrspace),
+            &fact_source_ty,
+            &fact_indices,
+        )?;
+        if !raw.unmodelable && raw.const_off >= 0 {
+            if raw.dyn_terms.is_empty() {
+                self.emit_sidecar.buffer_access_offsets.push(
+                    crate::emit_sidecar::BufferAccessOffset {
+                        id: result,
+                        root,
+                        byte_offset: raw.const_off as u64,
+                    },
+                );
+            } else if raw.dyn_terms.iter().all(|(_, stride)| *stride >= 0) {
+                let terms = raw
+                    .dyn_terms
+                    .iter()
+                    .map(|(index, stride)| {
+                        Ok((
+                            self.value_id(&index.value, &index.ty)?,
+                            u64::try_from(*stride).map_err(|_| {
+                                "native emitter: negative affine buffer stride".to_string()
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                self.emit_sidecar.buffer_access_affine_offsets.push(
+                    crate::emit_sidecar::BufferAccessAffineOffset {
+                        id: result,
+                        root,
+                        constant: raw.const_off as u64,
+                        terms,
+                    },
+                );
+            }
+        }
+        self.gep_provenance.insert(
+            name.to_string(),
+            GepProvenance {
+                root,
+                addrspace,
+                source_ty: fact_source_ty,
+                indices: fact_indices,
+                root_indices: None,
+                root_is_indexed_container: self.is_indexed_container_root(root, Some(storage)),
+            },
+        );
         Ok(true)
     }
 
@@ -648,7 +743,7 @@ impl Emitter {
         source_ty: &LlType,
         indices: &[TypedValue],
         instructions: &mut Vec<Instruction>,
-    ) -> Result<(), String> {
+    ) -> Result<(Word, LlType, Vec<TypedValue>), String> {
         if let LlValue::Local(base_name) = base_value {
             if let Some(prev) = self.gep_provenance.get(base_name).cloned() {
                 let name = format!("%air.selgep.{result}");
@@ -664,7 +759,7 @@ impl Emitter {
                         ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
                     }
                     instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
-                    return Ok(());
+                    return Ok((prev.root, prev.source_ty, indices));
                 }
             }
         }
@@ -676,7 +771,32 @@ impl Emitter {
             ops.push(Operand::IdRef(self.value_id(&idx.value, &idx.ty)?));
         }
         instructions.push(Self::inst(op, Some(ptr_type), Some(result), ops));
-        Ok(())
+        Ok((base, source_ty.clone(), indices.to_vec()))
+    }
+
+    pub(in crate::native::emitter) fn materialize_byte_lookup(
+        &mut self,
+        value: &LlValue,
+        ty: &LlType,
+        storage: StorageClass,
+        geps: &[(LlType, Vec<TypedValue>)],
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<Word, String> {
+        let mut ptr = None;
+        for (source, indices) in geps {
+            let target = gep_pointee(source, indices)?;
+            let ptr_ty = self.ptr_type_id(storage, &target)?;
+            ptr = Some(if let Some(parent) = ptr {
+                self.emit_selected_pointer_access_chain_from_id(
+                    ptr_ty, parent, storage, source, &target, indices, instructions,
+                )?
+            } else {
+                self.emit_selected_pointer_access_chain(
+                    ptr_ty, value, ty, source, &target, storage, indices, instructions,
+                )?
+            });
+        }
+        ptr.ok_or_else(|| "native emitter: empty byte lookup path".into())
     }
 
     pub(in crate::native::emitter) fn emit_selected_pointer_access_chain_from_id(

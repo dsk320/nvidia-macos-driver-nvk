@@ -48,6 +48,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "../nvrm_ddc_brightness_check.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
+#include "nvrmfb_cursor_scale.h"
 #include "nvrmfb_start_rate.h"
 #include "nvrm-rotation.h"
 #include "../../NVRM/nvrm_display_identity.h"
@@ -173,12 +174,47 @@ static inline void nvu_copy(void *d, const void *s, size_t n) { __asm__ __volati
 static inline void nvu_zero_wide(void *p, size_t n) { size_t q = n >> 3; __asm__ __volatile__("rep stosq" : "+D"(p), "+c"(q) : "a"(0ull) : "memory"); nvu_zero(p, n & 7); }
 #define FBTRACE(buf) do { trace(buf); } while (0)
 #define FBSEL(a) char _s[5] = { (char)((a) >> 24), (char)((a) >> 16), (char)((a) >> 8), (char)(a), 0 }
-#define FBLOG(fmt, ...) do { IOLog("NVRM-fb: " fmt "\n", ##__VA_ARGS__); kprintf("NVRM-fb: " fmt "\n", ##__VA_ARGS__); \
-    { char _tb[220]; snprintf(_tb, sizeof _tb, fmt, ##__VA_ARGS__); FBTRACE(_tb); } } while (0)
+static const unsigned kTraceMax = 900;
+static volatile int32_t gTraceN = 0, gTraceFull = 0;
+static inline bool nvfbTraceAvailable(void)
+{
+    return !__atomic_load_n(&gTraceFull, __ATOMIC_RELAXED) &&
+           __atomic_load_n(&gTraceN, __ATOMIC_RELAXED) < (int32_t)kTraceMax;
+}
+static inline bool nvfbLogVerbose(void)
+{
+    static int cached = -1;
+    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        uint32_t value = 0;
+        enabled = PE_parse_boot_argn("nvfblog", &value, sizeof value) && value == 1;
+        __atomic_store_n(&cached, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled == 1;
+}
+#define FBKLOG(fmt, ...) do { IOLog("NVRM-fb: " fmt "\n", ##__VA_ARGS__); kprintf("NVRM-fb: " fmt "\n", ##__VA_ARGS__); } while (0)
+#define FBTRACEF(fmt, ...) do { char _tb[220]; snprintf(_tb, sizeof _tb, fmt, ##__VA_ARGS__); FBTRACE(_tb); } while (0)
+#define FBLOG(fmt, ...) do { FBKLOG(fmt, ##__VA_ARGS__); FBTRACEF(fmt, ##__VA_ARGS__); } while (0)
+#define FBLOGV(fmt, ...) do { if (nvfbLogVerbose()) FBKLOG(fmt, ##__VA_ARGS__); if (nvfbTraceAvailable()) FBTRACEF(fmt, ##__VA_ARGS__); } while (0)
 static const char kPixelFormats[] = IO32BitDirectPixels "\0";
 static const char kPixelFormats30[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0";
 static const IODisplayModeID kModeId = 1;
-static const unsigned kTraceMax = 900;
+
+// Experimental. Keep macOS 15's hardware-scaled mode identity across DPMS.
+#ifndef NVRMFB_WAKE_MODE_REMAP
+#define NVRMFB_WAKE_MODE_REMAP 0
+#endif
+#if NVRMFB_WAKE_MODE_REMAP
+// Hotplug discovery runs later. Invalidate immediately on any reported
+// display change or GPU power event, including an event on a different head.
+static UInt32 gWakeModeGeneration = 1;
+#endif
+// Default off in the general build. An isolated trial build can opt in
+// without changing firmware settings. An explicit zero retains the old path.
+#ifndef NVRMFB_DPMS_AUDIO_DEFAULT
+#define NVRMFB_DPMS_AUDIO_DEFAULT 0
+#endif
+static UInt32 gDpmsHpdGeneration = 0;
 
 // Laptop panel brightness. macOS gives the brightness keys and the brightness slider to its built-in
 // display, an AppleBacklightDisplay. IOGraphics creates one (AppleBacklightDisplay::probe) for a connection
@@ -749,8 +785,53 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool dtIsCurrent(const IODetailedTimingInformationV2 &d) const;
     bool dtIsBootRaster(const IODetailedTimingInformationV2 &d) const;
     IODetailedTimingInformationV2 fCurDT = {};
+#if NVRMFB_WAKE_MODE_REMAP
+    UInt32 fWakeModeSink = 0;
+    UInt32 fWakeModeGeneration = 0;
+    uint64_t fWakeModeDeadline = 0;
+    bool canRemapWakeTiming() const
+    {
+        const uint64_t until = __atomic_load_n(&fWakeModeDeadline, __ATOMIC_ACQUIRE);
+        if (!until || mach_absolute_time() >= until || !fModeSet || !fSurf || !fPowerOn ||
+            fHeadSlept || fSysSlept || fStandby || fHidden || surroundActive() || fDpyLost ||
+            fEdidSwapped || fEdidSize < 128 || fStopping || fRotationEnabled || fTransform ||
+            fCurTransform || fModeDepth || fHdrActive || !(UInt32(fCurId) & 0x80000000u) ||
+            fCurDT.detailedTimingModeID != UInt32(fCurId) || fMode.timings.refreshRate != 100000u ||
+            fW <= fRasterW || fH <= fRasterH || fCurDT.horizontalScaled != fW ||
+            fCurDT.verticalScaled != fH || !fCurDT.pixelClock || !dtIsCurrent(fCurDT)) return false;
+        const UInt32 sink = __atomic_load_n(&fWakeModeSink, __ATOMIC_RELAXED);
+        return sink && sink == __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&fWakeModeGeneration, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&gWakeModeGeneration, __ATOMIC_ACQUIRE);
+    }
+    // macOS can renumber the same timing more than once during discovery.
+    // Never change the active scanout or suppress a request for a different mode.
+    void remapWakeTiming(unsigned fromMac)
+    {
+        if (!canRemapWakeTiming()) return;
+        IODetailedTimingInformationV2 expected = fCurDT;
+        int match = -1;
+        for (unsigned i = 0; i < fromMac; ++i) {
+            const auto &d = fDT[i];
+            if (!(d.detailedTimingModeID & 0x80000000u) || !dtIsCurrent(d)) continue;
+            expected.detailedTimingModeID = d.detailedTimingModeID;
+            if (memcmp(&expected, &d, sizeof d)) continue;
+            if (d.detailedTimingModeID == UInt32(fCurId) || match >= 0) return;
+            match = (int)i;
+        }
+        if (match < 0) return;
+        const UInt32 id = fDT[match].detailedTimingModeID;
+        for (unsigned i = 0; i < fNDT; ++i)
+            if (i != (unsigned)match && fDT[i].detailedTimingModeID == id) return;
+        if (!canRemapWakeTiming()) return;
+        FBLOG("fb%u DPMS active timing 0x%x -> 0x%x (no modeset)", fIndex, UInt32(fCurId), id);
+        fCurDT.detailedTimingModeID = id;
+        fCurId = (IODisplayModeID)id;
+    }
+#endif
     NvU32 fPitchAlign = 256;
     NvU32 fScalerMaxW = 0, fScalerMaxH = 0;
+    NvrmScalerLimits fScalerLimits = {};
     // Widest raster offered when it fits the scanout memory. Separate from the scaler limit: a 5120x1440 monitor whose
     // firmware started at 2560x1440 has a 3840-wide scaler limit, yet 5120x1440 needs less memory than 3840x2160.
     NvU32 fRasterMaxW = 0;
@@ -769,7 +850,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fEdidHits = 0;
     static void dtToKapi(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
     IOReturn switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h,
-                        UInt32 transform, bool hdr = false, bool testOnly = false, IOIndex depth = 0);
+                        UInt32 transform, bool hdr = false, bool testOnly = false, IOIndex depth = 0,
+                        const IODetailedTimingInformationV2 *cursorTiming = nullptr);
     void publishTimingCaps();
     bool fTimingCapsPublished = false;   // publishTimingCaps ran (the EDID may arrive later and change the range)
     unsigned fLastOk = 0; int fFlipResult = -99;
@@ -777,11 +859,17 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     struct NvKmsKapiMemory *fCurMem = nullptr; struct NvKmsKapiSurface *fCurSurf = nullptr;
     void *fCurKva = nullptr; NvU32 fCurDim = 0;
     NvU32 fCurMaxPx = 0, fCurCompModes = 0;
+    UInt32 *fCurSrc = nullptr;
+    UInt32 fCurSrcW = 0, fCurSrcH = 0;
+    SInt32 fCurSrcHotX = 0, fCurSrcHotY = 0;
+    SInt64 fCurPointX = 0, fCurPointY = 0;
+    bool fCurPointValid = false;
     SInt32 fCurX = 0, fCurY = 0; bool fCurVisible = false; bool fCurHaveImage = false;
     unsigned fCurApplies = 0; int fCurRc = 0;
     // What the head's cursor shows since the last cursorApply that named its surface (fCurSurf or none). Unknown after a
     // failed apply and after a mode set, whose request names no cursor; the next apply then names it again.
     struct NvKmsKapiSurface *fCurShown = nullptr; bool fCurShownKnown = false;
+    bool fCurSleepPending = false;   // display gate only, never the cursor event queue
     // setCursorState only records the position and visibility (under fCurStateLock) and has fCursorCall apply them.
     // WindowServer calls it for every mouse event from its cursor queue while holding CoreDisplay's cursor mutex,
     // which its main thread takes for every event too, so an NVKMS cursor flip (about 0.3 ms, under the display gate)
@@ -796,12 +884,20 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static void cursorFire(thread_call_param_t p0, thread_call_param_t);
     bool fCursorEnabled = false;
     bool cursorInit();
+    bool cursorPack(NvU32 dw, NvU32 dh);
+    void mapCursorPointLocked(SInt32 &x, SInt32 &y) const;
     bool cursorApply(bool imageChanged = false);
     IOReturn setCursorImageLocked(void *cursorImage);
     uint64_t fVblNext = 0;
     unsigned fHudFrames = 0;
     NvU32 fNumHeads = 0, fNumConnectors = 0;
     struct { IOFBInterruptProc proc; OSObject *target; void *ref; } fVbl = {}, fConnect = {};
+#if defined(NVRMFB_VBL_REQUESTS)
+    bool fVblEnabled = true;
+    bool fHwVblArmed = false;
+    bool queueHwVblLocked(bool trace);
+    void deliverRequestedVbl(bool hardware = false);
+#endif
     // This instance exists because a display appeared after boot (see gNDpyBoot), and its connect handler has already
     // been fired once -- see connectNotifyFire and enableController.
     bool fHotplugBorn = false, fConnectFired = false;
@@ -821,6 +917,20 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     unsigned fAudioAttempt = 0;
     bool fAudioValid = false;
     uint8_t fAudioCodec[4] = {};
+    struct DpmsAudio {
+        bool armed = false;
+        uint64_t audioGeneration = 0;
+        UInt32 gpuGeneration = 0, sinkGeneration = 0, hpdGeneration = 0;
+        NvKmsKapiDisplay display = 0;
+        NvKmsKapiConnector connector = 0;
+        NvU32 type = 0;
+        NvU16 size = 0;
+        NvU8 edid[NVKMS_KAPI_EDID_BUFFER_SIZE] = {}, codec[4] = {};
+    } fDpmsAudio;
+    UInt32 fGpuPowerGeneration = 0;
+    bool dpmsAudioSinkReady() const;
+    void snapshotDpmsAudio();
+    bool sameDpmsAudio() const;
     thread_call_t fConnectNotify = nullptr;
     void notifyConnectionChanged(unsigned delayMs);
     static void connectNotifyFire(thread_call_param_t p0, thread_call_param_t);
@@ -944,12 +1054,23 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     static constexpr NvU64 kPrezeroLargeBar1 = 2048ull << 20;
     unsigned prezeroMaxBuckets() const { return fBarLen >= kPrezeroLargeBar1 ? 12u : 8u; }
     unsigned prezeroPerBucket() const { return fBarLen >= kPrezeroLargeBar1 ? 6u : 4u; }
-    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 64u : 32u; }
+    unsigned prezeroMaxSlots() const { return fBarLen >= kPrezeroLargeBar1 ? 48u : 32u; }
+    struct PrezeroBatch {
+        NvU64 remaining = 36ull << 20;
+        unsigned blocks = 4;
+        bool consume(NvU64 size) {
+            if (!blocks || !size || size > remaining) return false;
+            remaining -= size;
+            --blocks;
+            return true;
+        }
+    };
     NvU64 prezeroMaxBlock() const { return fBarLen >= kPrezeroLargeBar1 ? (36ull << 20) : (8ull << 20); }
     NvU64 prezeroMaxBytes() const {
         if (fBarLen < kPrezeroLargeBar1) return 64ull << 20;
         const NvU64 scaled = fBarLen / 32ull;
-        return scaled < (256ull << 20) ? scaled : (256ull << 20);
+        const NvU64 ceiling = 4 * prezeroMaxBlock();
+        return scaled < ceiling ? scaled : ceiling;
     }
     struct NVPrezeroSlot {
         struct NvKmsKapiFunctionsTable *kms;
@@ -958,7 +1079,29 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
         void *kva;
         NvU64 phys;
         NvU64 size;
+        bool primed = false;
     };
+    // Two extra one-deep size classes for repeated large desktop surfaces.
+    // Never borrow normal slots, expand the ordinary batch or cache used memory.
+    static constexpr NvU64 kWideMinBar = 8ull << 30;
+    static constexpr NvU64 kWideMaxBlock = 48ull << 20;
+    struct WideDemand {
+        NvU64 size = 0;
+        uint64_t stamp = 0;
+        bool pending = false;
+        NVPrezeroSlot spare = {};
+    };
+    WideDemand fWide[2] = {};
+    uint64_t fWideTick = 0;
+    bool wideEligible(NvU64 size) const {
+        return fBarLen >= kWideMinBar && size > (36ull << 20) && size <= kWideMaxBlock;
+    }
+    unsigned wideCountLocked() const {
+        return (fWide[0].spare.mem ? 1u : 0u) + (fWide[1].spare.mem ? 1u : 0u);
+    }
+    NvU64 wideBytesLocked() const { return fWide[0].spare.size + fWide[1].spare.size; }
+    bool wideRequestLocked(NvU64 size, NVPrezeroSlot &hit);
+    int widePickLocked() const;
     struct NVPrezeroBucket {
         NvU64 size;
         uint64_t stamp;
@@ -969,17 +1112,31 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlotsCap] = {};
     unsigned fPrezeroCount = 0;
     NvU64 fPrezeroBytes = 0;
+    NvU64 fPrezeroDisplayBytes = 0;
     NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBucketsCap] = {};
     uint64_t fPrezeroTick = 0;
     bool fPrezeroSuspended = false;
     bool fPrezeroWorking = false;
+    uint64_t fPrezeroRefillAfter = 0;
+    uint64_t fPrezeroReclaimAfter = 0;
+    bool prezeroRefillAllowedLocked() const;
+    bool prezeroReclaimUnderGate(NvU64 want);
+    bool fPrezeroDisplayBurst = true;
+    NvU64 fPrezeroPendingSize = 0;
+    unsigned fPrezeroPendingCount = 0;
     static void prezeroFire(thread_call_param_t p0, thread_call_param_t);
     bool prezeroIsHotSizeLocked(NvU64 sz) const;
+    void prezeroNoteDisplayLocked();
+    unsigned prezeroTargetLocked(NvU64 size) const;
+    unsigned prezeroRefillSlotsLocked() const;
+    bool prezeroLastDisplayFitsLocked(NvU64 size, unsigned have) const;
+    bool prezeroReplaceableLocked(NvU64 size, bool &keptDisplay) const;
     void prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const;
-    NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const;
+    NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked, bool *prime = nullptr) const;
     bool prezeroEvictOneLocked(NVPrezeroSlot *victimOut);
     bool prezeroDrain(bool suspendAndWait);
     bool prezeroDrainUnderGate(NvU64 minBytes = 0);
+    bool prezeroDrainCountedUnderGate(NvU64 minBytes, NvU64 *released);
     unsigned fVblReg = 0;
     unsigned long long fVblCalls = 0;
     unsigned fApertureLogged = 0;
@@ -1021,10 +1178,16 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     UInt64 fBlackLutDeadline = 0;
     bool fRelightAudioValid = false;   // the reconnect carried a readable EDID, so cached audio may be republished
     static void eventCallback(const struct NvKmsKapiEvent *event) {
+#if NVRMFB_WAKE_MODE_REMAP
+        if (event->type == NVKMS_EVENT_TYPE_DPY_CHANGED || event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED)
+            __atomic_add_fetch(&gWakeModeGeneration, 1u, __ATOMIC_RELEASE);
+#endif
         // only display changes are logged: the routine events arrive every minute for as long as the Mac is up, and
         // in sent logs they pushed every boot line past the collector's 512 KB limit
-        if (event->type == NVKMS_EVENT_TYPE_DPY_CHANGED || event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED)
+        if (event->type == NVKMS_EVENT_TYPE_DPY_CHANGED || event->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) {
+            __atomic_add_fetch(&gDpmsHpdGeneration, 1u, __ATOMIC_RELEASE);
             FBLOG("kapi event type %d (display change)", (int)event->type);
+        }
         if (event->type == NVKMS_EVENT_TYPE_FLIP_OCCURRED && event->u.flipOccurred.head < 8
             && event->u.flipOccurred.layer == NVKMS_KAPI_LAYER_PRIMARY_IDX) {
             OSIncrementAtomic(&sFlipLatched[event->u.flipOccurred.head]);
@@ -1062,6 +1225,9 @@ public:
         if (!fNDT) {
             unsigned n = 0;
             if (fRotationEnabled && fModeSet && fCurId != kModeId && fCurDT.pixelClock) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
+#if NVRMFB_WAKE_MODE_REMAP
+            if (canRemapWakeTiming()) { fDT[0] = fCurDT; n = 1; }
+#endif
             fNDT = addKmsRefreshModes(n);
         }
         return (listBootMode() ? 1 : 0) + fNDT; }
@@ -1162,8 +1328,13 @@ public:
     IOReturn ddcPowerGated(void *on, void *, void *, void *);
     void ddcSetPowered(bool on);
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) override;
+#if defined(NVRMFB_VBL_REQUESTS)
+    IOReturn unregisterInterrupt(void *interruptRef) override;
+    IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+#else
     IOReturn unregisterInterrupt(void *interruptRef) override { return kIOReturnSuccess; }
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override { return kIOReturnSuccess; }
+#endif
     // While the kernel's text console owns the home scanout it is drawn, and so scanned out, in 8-bit BGRA. A 30-bit mode
     // changes over at the WindowServer's first frame (promoteScanout) and back when the WindowServer goes (demoteScanout).
     bool fScanWant30 = false, fScanDemoted = false, fScanConsole = false;
@@ -1571,6 +1742,11 @@ bool NVRMNVDAFramebuffer::kapiInit()
     if (ri->numHeads && ri->numHeads <= 8) gNumHeads = ri->numHeads;
     FBLOG("device: heads %u connectors %u pitchAlignment %u hasVideoMemory %u max %ux%u", ri->numHeads, ri->numConnectors, ri->caps.pitchAlignment, ri->caps.hasVideoMemory, ri->caps.maxWidthInPixels, ri->caps.maxHeightInPixels);
     fNumHeads = ri->numHeads; fNumConnectors = ri->numConnectors;
+    UInt32 scalerMpps = 0;
+    PE_parse_boot_argn("nvfbscalermpps", &scalerMpps, sizeof scalerMpps);
+    fScalerLimits = {ri->caps.maxWidthInPixels, ri->caps.maxHeightInPixels, nvrmScalerRateLimit(scalerMpps)};
+    if (scalerMpps) FBLOG("fb%u nvfbscalermpps=%u, effective %llu pixels/s (0 = uncapped, valid 1000..100000 MPix/s)",
+                         fIndex, scalerMpps, fScalerLimits.pixelsPerSecond);
     NvU32 pitchAlign = ri->caps.pitchAlignment ? ri->caps.pitchAlignment : 256;
     fVtFbBase = ri->vtFbBaseAddress; fVtFbSize = ri->vtFbSize;
     FBLOG("vtFb (NVKMS's view of the console fb): base 0x%llx size %llu", fVtFbBase, fVtFbSize);
@@ -2709,7 +2885,7 @@ bool NVRMNVDAFramebuffer::activateStandby()
     return true;
 }
 
-static char gTrace[32768]; static volatile SInt32 gTraceLen = 0, gTraceN = 0, gTraceFull = 0;
+static char gTrace[32768]; static volatile SInt32 gTraceLen = 0;
 // The trace was published as the registry property "NVRMTrace" on every log line. Registry properties
 // carry no privilege, so `ioreg` handed any process the whole 32 KB - including the pointers logged in
 // the boot path: the VBL IOFBInterruptProc (a kext text address, i.e. the KASLR slide), NVKMS heap
@@ -2724,10 +2900,10 @@ static int nvfbTracePublish(void)
 }
 void NVRMNVDAFramebuffer::trace(const char *s)
 {
-    if (gTraceFull || gTraceN >= (SInt32)kTraceMax) return;
+    if (!nvfbTraceAvailable()) return;
     size_t n = strlen(s);
     SInt32 off = OSAddAtomic((SInt32)(n + 1), &gTraceLen);
-    if (off < 0 || (size_t)off + n + 2 >= sizeof gTrace) { gTraceFull = 1; return; }
+    if (off < 0 || (size_t)off + n + 2 >= sizeof gTrace) { __atomic_store_n(&gTraceFull, 1, __ATOMIC_RELAXED); return; }
     const size_t offset = (size_t)off;
     memcpy(gTrace + offset, s, n); gTrace[offset + n] = '\n';
     OSIncrementAtomic(&gTraceN);
@@ -2744,7 +2920,7 @@ void NVRMNVDAFramebuffer::trace(const char *s)
     OSString *value = OSString::withCString(snapshot);
     IOFree(snapshot, bytes);
     if (value) { me->setProperty("NVRMTrace", value); value->release(); }
-    me->setProperty("NVRMTraceCount", (unsigned long long)gTraceN, 32);
+    me->setProperty("NVRMTraceCount", (unsigned long long)__atomic_load_n(&gTraceN, __ATOMIC_RELAXED), 32);
 }
 static IORecursiveLock *startLock()
 {
@@ -2806,6 +2982,8 @@ bool NVRMNVDAFramebuffer::waitFlipDone(uint64_t limitUs)
 // its flip latches, i.e. reintroduces the strobe). The counters report the real wait the compositor
 // path takes, which is what an on-machine flicker check reads.
 static int gFlipLatch = 1;
+static int gModeKeepFront = -1;
+static int gModeKeptFrames = 0;
 // 1 = at 143 Hz and above a latch setting of 1 is run as 2 (see nvrmFlipLatchMode); 0 keeps the synchronous wait at any rate.
 static int gFlipLatchAuto = 1;
 static int gFlipLatchWaits = 0, gFlipLatchTimeouts = 0, gFlipLatchMaxUs = 0, gFlipLatchLate = 0;
@@ -3392,6 +3570,8 @@ bool NVRMNVDAFramebuffer::cursorInit()
     if (!fCursorCall) fCursorCall = thread_call_allocate_with_options(
         cursorFire, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!fCurStateLock || !fCursorCall) { FBLOG("cursor: lock or thread call allocation FAILED"); return false; }
+    if (!fCurSrc) fCurSrc = (UInt32 *)IOMalloc(256 * 256 * sizeof(UInt32));
+    if (!fCurSrc) { FBLOG("cursor: source image allocation FAILED"); return false; }
     NvU32 dim = fCurMaxPx;
     if (dim > 256) dim = 256;
     NvU64 sz = (NvU64)dim * (NvU64)dim * 4ull;
@@ -3435,6 +3615,14 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
     NVRMHeadGate::waitForCursor(startLock(), primaryGate());
     if (OSAddAtomic(0, &fStopping)) return false;
     if (!fKms || !fDev || !fCurSurf || !fModeSet) return false;
+    // A queued move or image can arrive after DPMS off. Preserve the newest
+    // request without asking KMS to flip an inactive head. Returning failure
+    // here would discard a valid converted image in setCursorImageLocked.
+    if (fHeadSlept) {
+        fCurSleepPending = true;
+        fCurShownKnown = false;
+        return true;
+    }
     struct NvKmsKapiRequestedModeSetConfig *cfg =
         (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
     struct NvKmsKapiModeSetReplyConfig *rep =
@@ -3481,11 +3669,16 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
         fCurShownKnown = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
         fCurShown = want;
     }
-    if (fCurApplies < 3 || (fCurApplies % 1000) == 0)
-        FBLOG("cursor apply %u: ok %u rc %d at %d,%d visible %u",
-              fCurApplies, (unsigned)ok, cursorRc, (int)x, (int)y, (unsigned)visible);
+    const bool success = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    if (fCurApplies < 3 || (fCurApplies % 1000) == 0) {
+        if (success)
+            FBLOGV("cursor apply %u: ok %u rc %d at %d,%d visible %u",
+                   fCurApplies, (unsigned)ok, cursorRc, (int)x, (int)y, (unsigned)visible);
+        else
+            FBLOG("cursor apply %u failed: ok %u rc %d visible %u",
+                  fCurApplies, (unsigned)ok, cursorRc, (unsigned)visible);
+    }
     fCurApplies++;
-    bool success = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     return success;
 }
@@ -3513,12 +3706,68 @@ IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
     if (OSAddAtomic(0, &fStopping) || !fCurKva || !fCurSurf) return kIOReturnUnsupported;
     return setCursorImageLocked(cursorImage);
 }
+bool NVRMNVDAFramebuffer::cursorPack(NvU32 dw, NvU32 dh)
+{
+    UInt32 w = fCurSrcW, h = fCurSrcH;
+    const UInt32 *img = fCurSrc;
+    if (!img || !fCurKva || !w || !h || w > fCurDim || h > fCurDim || fCurDim > 256) return false;
+    const NvU32 viewportW = fW, viewportH = fH;
+    const bool axes = (fCurTransform & kIOScaleSwapAxes) != 0;
+    const NvU32 rw = axes ? viewportH : viewportW, rh = axes ? viewportW : viewportH;
+    if (!dw) dw = axes ? fH : fW;
+    if (!dh) dh = axes ? fW : fH;
+    const size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
+    UInt32 *scaled = nullptr, *turned = nullptr;
+    SInt32 thx = fCurSrcHotX, thy = fCurSrcHotY;
+    const UInt32 nw = nvrmfb_cursor_len(w, rw, dw), nh = nvrmfb_cursor_len(h, rh, dh);
+    if (rw && rh && dw && dh && (nw != w || nh != h) && nw <= fCurDim && nh <= fCurDim) {
+        scaled = (UInt32 *)IOMalloc(bytes);
+        if (scaled && nvrmfb_cursor_resample(scaled, nw, nh, img, w, h)) {
+            thx = (SInt32)((SInt64)thx * rw / dw);
+            thy = (SInt32)((SInt64)thy * rh / dh);
+            if (nw < w && thx >= (SInt32)nw) thx = (SInt32)nw - 1;
+            if (nh < h && thy >= (SInt32)nh) thy = (SInt32)nh - 1;
+            img = scaled; w = nw; h = nh;
+        }
+    }
+    if (fCurTransform) {
+        const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
+        const bool ix = (fCurTransform & kIOScaleInvertX) != 0, iy = (fCurTransform & kIOScaleInvertY) != 0;
+        const UInt32 turnedW = swap ? h : w, turnedH = swap ? w : h;
+        turned = (UInt32 *)IOMalloc(bytes);
+        if (!turned) {
+            if (scaled) IOFree(scaled, bytes);
+            return false;
+        }
+        for (UInt32 y = 0; y < turnedH; y++) for (UInt32 x = 0; x < turnedW; x++) {
+            const UInt32 ux = iy ? turnedW - 1 - x : x, uy = ix ? turnedH - 1 - y : y;
+            const UInt32 sx = swap ? uy : ux, sy = swap ? ux : uy;
+            turned[y * turnedW + x] = img[sy * w + sx];
+        }
+        if (swap) { const SInt32 t = thx; thx = thy; thy = t; }
+        if (iy) thx = (SInt32)turnedW - thx - 1;
+        if (ix) thy = (SInt32)turnedH - thy - 1;
+        img = turned; w = turnedW; h = turnedH;
+    }
+    const bool packed = nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
+    if (turned) IOFree(turned, bytes);
+    if (scaled) IOFree(scaled, bytes);
+    if (!packed) return false;
+    __asm__ __volatile__("sfence" ::: "memory");
+    IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
+    fCurRasterW = viewportW; fCurRasterH = viewportH;
+    fCurMapTransform = fCurTransform;
+    fCurDesktopW = dw; fCurDesktopH = dh;
+    fCurHotX = fCurSrcHotX; fCurHotY = fCurSrcHotY;
+    fCurTurnedHotX = thx; fCurTurnedHotY = thy;
+    if (fCurPointValid) mapCursorPointLocked(fCurX, fCurY);
+    IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
+    return true;
+}
 IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
 {
-    size_t bytes = (size_t)fCurDim * fCurDim * sizeof(UInt32);
-    UInt32 *staging = (UInt32 *)IOMalloc(bytes);
-    if (!staging) return kIOReturnNoMemory;
-    nvu_zero(staging, bytes);
+    if (!fCurSrc || !fCurStateLock || !fCurDim || fCurDim > 256) return kIOReturnUnsupported;
+    nvu_zero(fCurSrc, (size_t)fCurDim * fCurDim * sizeof(UInt32));
     IOHardwareCursorDescriptor d; nvu_zero(&d, sizeof d);
     d.majorVersion = kHardwareCursorDescriptorMajorVersion;
     d.minorVersion = kHardwareCursorDescriptorMinorVersion;
@@ -3528,38 +3777,15 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
     IOHardwareCursorInfo ci; nvu_zero(&ci, sizeof ci);
     ci.majorVersion = kHardwareCursorInfoMajorVersion;
     ci.minorVersion = kHardwareCursorInfoMinorVersion;
-    ci.hardwareCursorData = (UInt8 *)staging;
-    bool converted = convertCursorImage(cursorImage, &d, &ci);
-    UInt32 w = ci.cursorWidth, h = ci.cursorHeight; const UInt32 *img = staging; UInt32 *turned = nullptr;
-    converted = converted && w && h && w <= fCurDim && h <= fCurDim;
-    SInt32 hx = (SInt32)ci.cursorHotSpotX, hy = (SInt32)ci.cursorHotSpotY, thx = hx, thy = hy;
-    if (converted && fCurTransform && w && h && (UInt64)w * h * sizeof(UInt32) <= bytes) {
-        const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
-        const bool ix = (fCurTransform & kIOScaleInvertX) != 0, iy = (fCurTransform & kIOScaleInvertY) != 0;
-        const UInt32 dw = swap ? h : w, dh = swap ? w : h;
-        turned = (UInt32 *)IOMalloc(bytes);
-        if (!turned) converted = false;
-        if (turned) {
-            for (UInt32 y = 0; y < dh; y++) for (UInt32 x = 0; x < dw; x++) {
-                const UInt32 ux = iy ? dw - 1 - x : x, uy = ix ? dh - 1 - y : y;
-                const UInt32 sx = swap ? uy : ux, sy = swap ? ux : uy;
-                turned[y * dw + x] = staging[sy * w + sx];
-            }
-            thx = swap ? hy : hx; thy = swap ? hx : hy;
-            if (iy) thx = (SInt32)dw - thx - 1;
-            if (ix) thy = (SInt32)dh - thy - 1;
-            img = turned; w = dw; h = dh;
-        }
+    ci.hardwareCursorData = (UInt8 *)fCurSrc;
+    const bool converted = convertCursorImage(cursorImage, &d, &ci);
+    fCurSrcW = converted ? ci.cursorWidth : 0;
+    fCurSrcH = converted ? ci.cursorHeight : 0;
+    if (converted) {
+        fCurSrcHotX = (SInt32)ci.cursorHotSpotX;
+        fCurSrcHotY = (SInt32)ci.cursorHotSpotY;
     }
-    bool packed = converted && nvrmPackCursor((UInt32 *)fCurKva, fCurDim, img, w, h);
-    if (packed) {
-        IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
-        fCurHotX = hx; fCurHotY = hy; fCurTurnedHotX = thx; fCurTurnedHotY = thy;
-        IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
-    }
-    if (turned) IOFree(turned, bytes);
-    IOFree(staging, bytes);
-    if (!packed) {
+    if (!converted || !cursorPack(fCurDesktopW, fCurDesktopH)) {
         bool hadImage = fCurHaveImage;
         fCurHaveImage = false;
         if (hadImage) cursorApply();
@@ -3567,7 +3793,6 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
         if (++refused <= 4) FBLOG("cursor conversion declined %u (discovery or unsupported image)", refused);
         return kIOReturnUnsupported;
     }
-    __asm__ __volatile__("sfence" ::: "memory");
     fCurHaveImage = true;
     static unsigned images;
     if (++images <= 4) FBLOG("K8 cursor image %u: %ux%u hot %u,%u plane %u",
@@ -3576,29 +3801,32 @@ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
     if (!cursorApply(true)) { fCurHaveImage = false; cursorApply(); return kIOReturnUnsupported; }
     return kIOReturnSuccess;
 }
+void NVRMNVDAFramebuffer::mapCursorPointLocked(SInt32 &x, SInt32 &y) const
+{
+    const UInt32 transform = fCurMapTransform;
+    const bool swap = (transform & kIOScaleSwapAxes) != 0;
+    const NvU32 tw = swap ? fCurRasterH : fCurRasterW, th = swap ? fCurRasterW : fCurRasterH;
+    const NvU32 dw = fCurDesktopW, dh = fCurDesktopH;
+    SInt64 px = fCurPointX, py = fCurPointY;
+    if (dw && dh && tw && th && (dw != tw || dh != th)) {
+        px = px * tw / dw;
+        py = py * th / dh;
+    }
+    if (swap) { const SInt64 t = px; px = py; py = t; }
+    if (transform & kIOScaleInvertY) px = (SInt64)fCurRasterW - 1 - px;
+    if (transform & kIOScaleInvertX) py = (SInt64)fCurRasterH - 1 - py;
+    px -= fCurTurnedHotX; py -= fCurTurnedHotY;
+    x = (SInt32)(px < INT32_MIN ? INT32_MIN : px > INT32_MAX ? INT32_MAX : px);
+    y = (SInt32)(py < INT32_MIN ? INT32_MIN : py > INT32_MAX ? INT32_MAX : py);
+}
 IOReturn NVRMNVDAFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
     if (!fCurSurf || !fCursorCall || !fCurStateLock) return kIOReturnUnsupported;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
-    {
-        const UInt32 transform = fCurMapTransform;
-        const bool swap = (transform & kIOScaleSwapAxes) != 0;
-        const NvU32 tw = swap ? fCurRasterH : fCurRasterW, th = swap ? fCurRasterW : fCurRasterH;
-        const NvU32 dw = fCurDesktopW, dh = fCurDesktopH;
-        SInt64 px = (SInt64)x + fCurHotX, py = (SInt64)y + fCurHotY;
-        if (dw && dh && (dw != tw || dh != th)) {
-            px = px * tw / dw;
-            py = py * th / dh;
-        }
-        if (transform) {
-            if (swap) { const SInt64 t = px; px = py; py = t; }
-            if (transform & kIOScaleInvertY) px = (SInt64)fCurRasterW - 1 - px;
-            if (transform & kIOScaleInvertX) py = (SInt64)fCurRasterH - 1 - py;
-            px -= fCurTurnedHotX; py -= fCurTurnedHotY;
-        } else { px -= fCurHotX; py -= fCurHotY; }
-        x = (SInt32)(px < INT32_MIN ? INT32_MIN : px > INT32_MAX ? INT32_MAX : px);
-        y = (SInt32)(py < INT32_MIN ? INT32_MIN : py > INT32_MAX ? INT32_MAX : py);
-    }
+    fCurPointX = (SInt64)x + fCurHotX;
+    fCurPointY = (SInt64)y + fCurHotY;
+    fCurPointValid = true;
+    mapCursorPointLocked(x, y);
     const bool same = x == fCurX && y == fCurY && visible == fCurVisible && fCurRc == NV_KMS_FLIP_RESULT_SUCCESS;
     fCurX = x; fCurY = y; fCurVisible = visible;
     IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
@@ -3665,6 +3893,101 @@ uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()
     }
     uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;
 }
+#if defined(NVRMFB_VBL_REQUESTS)
+static int gVblRequestMask = NVRMFB_VBL_REQUESTS;
+static int gVblQueueMask = 0;
+struct NvrmVblStats {
+    SInt64 enables, disables, forwarded, masked, skipped, unarmed;
+};
+static NvrmVblStats gVblRequests[2];
+
+struct NvrmVblLock {
+    IOSimpleLock *lock;
+    IOInterruptState saved;
+    explicit NvrmVblLock(IOSimpleLock *value) : lock(value) {
+        if (lock) saved = IOSimpleLockLockDisableInterrupt(lock);
+    }
+    ~NvrmVblLock() {
+        if (lock) IOSimpleLockUnlockEnableInterrupt(lock, saved);
+    }
+    NvrmVblLock(const NvrmVblLock &) = delete;
+    NvrmVblLock &operator=(const NvrmVblLock &) = delete;
+};
+
+IOReturn NVRMNVDAFramebuffer::setInterruptState(void *interruptRef, UInt32 state)
+{
+    if (interruptRef != &fVbl) return kIOReturnSuccess;
+    if (state != kDisabledInterruptState && state != kEnabledInterruptState) return kIOReturnBadArgument;
+    NvrmVblLock guard(fFlipCacheLock);
+    if (fVbl.proc) {
+        fVblEnabled = state == kEnabledInterruptState;
+        if (!fVblEnabled) fHwVblArmed = false;
+        if (fHead < 2) {
+            auto &stats = gVblRequests[fHead];
+            OSAddAtomic64(1, fVblEnabled ? &stats.enables : &stats.disables);
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVRMNVDAFramebuffer::unregisterInterrupt(void *interruptRef)
+{
+    if (interruptRef == &fVbl) {
+        NvrmVblLock guard(fFlipCacheLock);
+        fVbl = {};
+        fVblEnabled = false;
+        fHwVblArmed = false;
+    }
+    return kIOReturnSuccess;
+}
+
+static bool nvrmVblHeadSelected(int mask, unsigned head)
+{
+    return head < 2 && mask >= 0 && mask <= 3 && ((unsigned)mask & (1u << head));
+}
+
+bool NVRMNVDAFramebuffer::queueHwVblLocked(bool trace)
+{
+    fHwVblArmed = fVbl.proc && fVblEnabled;
+    if (trace || !fVbl.proc || fVblEnabled ||
+        !nvrmVblHeadSelected(__atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED), fHead) ||
+        !nvrmVblHeadSelected(__atomic_load_n(&gVblQueueMask, __ATOMIC_RELAXED), fHead)) return true;
+    auto &stats = gVblRequests[fHead];
+    OSAddAtomic64(1, &stats.skipped);
+    OSAddAtomic64(1, &stats.masked);
+    return false;
+}
+
+void NVRMNVDAFramebuffer::deliverRequestedVbl(bool hardware)
+{
+    decltype(fVbl) handler = {};
+    {
+        NvrmVblLock guard(fFlipCacheLock);
+        const bool armed = !hardware || fHwVblArmed;
+        if (hardware) fHwVblArmed = false;
+        if (!fVbl.proc || fStopping) return;
+        const int mask = __atomic_load_n(&gVblRequestMask, __ATOMIC_RELAXED);
+        if (fHead < 2) {
+            auto &stats = gVblRequests[fHead];
+            if (nvrmVblHeadSelected(mask, fHead)) {
+                if (fVblEnabled && !armed) OSAddAtomic64(1, &stats.unarmed);
+                if (!fVblEnabled || (!armed && nvrmVblHeadSelected(
+                        __atomic_load_n(&gVblQueueMask, __ATOMIC_RELAXED), fHead))) {
+                    OSAddAtomic64(1, &stats.masked);
+                    return;
+                }
+            }
+            OSAddAtomic64(1, &stats.forwarded);
+        }
+        handler = fVbl;
+        if (handler.target) handler.target->retain();
+    }
+    handler.proc(handler.target, handler.ref);
+    if (handler.target) handler.target->release();
+    __atomic_add_fetch(&fVblCalls, 1, __ATOMIC_RELAXED);
+}
+
+#endif
 // The hardware vblank registration is retried every kHwVblRetryTicks ticks of the fallback timer (5 s at 60 Hz, 2 s at
 // 144 Hz), a dozen times per mode set; a refusal that holds that long is taken as final and the timer stays the VBL.
 static const unsigned kHwVblRetryTicks = 300, kHwVblMaxTries = 12;
@@ -3706,7 +4029,11 @@ void NVRMNVDAFramebuffer::hwVblDeliver(thread_call_param_t p0, thread_call_param
                                  me->fHead, traceCount, me->fHwVblTraceEpoch,
                                  "hw", "interrupt_callback");
     if (!me->fHwVblCb) return;
+#if defined(NVRMFB_VBL_REQUESTS)
+    me->deliverRequestedVbl(true);
+#else
     if (me->fVbl.proc) { me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++; }
+#endif
     if (++me->fHwVblCalls == 1) FBLOG("hw vblank: first VBL from head %u's real vblank (period %llu abs)", me->fHead, me->vblPeriodAbs());
 }
 void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
@@ -3739,12 +4066,21 @@ void NVRMNVDAFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     }
     {   uint64_t nowv = 0; clock_get_uptime(&nowv); const uint64_t per = me->vblPeriodAbs();
         const bool hwLive = me->fHwVblLast && nowv - me->fHwVblLast < 2 * per;
-        if (!hwLive && me->fVbl.proc) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        if (!hwLive)
+#else
+        if (!hwLive && me->fVbl.proc)
+#endif
+        {
             const bool traceActive = nvrmFrameTraceSlotActive(me->fNmFrameTraceSlots, me->fHead);
             const UInt64 traceTick = traceActive ? mach_absolute_time() : 0;
             const UInt64 traceCount = traceActive
                 ? __atomic_add_fetch(&me->fVblFallbackTraceCount, 1, __ATOMIC_RELAXED) : 0;
+#if defined(NVRMFB_VBL_REQUESTS)
+            me->deliverRequestedVbl();
+#else
             me->fVbl.proc(me->fVbl.target, me->fVbl.ref); me->fVblCalls++;
+#endif
             if (traceActive)
                 nvrmFrameTraceVblankEmit(&me->fNmFrameTraceVblLines, traceTick, me->fGpuId,
                                          me->fHead, traceCount, me->fHwVblTraceEpoch,
@@ -3904,7 +4240,7 @@ bool NVRMNVDAFramebuffer::applyMode()
     // accelerated frame while leaving the boot console in BGRA.
     if (ok && maxDepth() && !fScanConsole && !fScan30) fScanWant30 = true;
     fCurShownKnown = false;   // the mode set named no cursor
-    publishCursorGeometry(nullptr);
+    if (ok) publishCursorGeometry(fCurId == kModeId ? nullptr : &fCurDT);
     publishFlipWait();
     fHwVblTries = 0;
     return ok;
@@ -4148,6 +4484,12 @@ void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline, bo
     if (!call || !fFlipCacheLock) return;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(fFlipCacheLock);
     if (!fStopping) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        if (call == fHwVblCall && !queueHwVblLocked(hwVblTrace)) {
+            IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
+            return;
+        }
+#endif
         if (hwVblTrace) {
             fHwVblTraceTick = hwVblTraceTick;
             fHwVblTracePendingCount = hwVblTraceCount;
@@ -4309,6 +4651,7 @@ void NVRMNVDAFramebuffer::free()
     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
     if (fDdcSinkLock) { IORecursiveLockFree(fDdcSinkLock); fDdcSinkLock = nullptr; }
+    if (fCurSrc) { IOFree(fCurSrc, 256 * 256 * sizeof(UInt32)); fCurSrc = nullptr; }
     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
     OSSafeReleaseNULL(fRotationPublishedSizes);
     if (fRotationAttributesLock) { IOLockFree(fRotationAttributesLock); fRotationAttributesLock = nullptr; }
@@ -4431,16 +4774,65 @@ IOReturn NVRMNVDAFramebuffer::requestProbe(IOOptionBits options)
 void NVRMNVDAFramebuffer::publishCursorGeometry(const IODetailedTimingInformationV2 *d)
 {
     if (!fCurStateLock) return;
-    IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
-    fCurRasterW = fW; fCurRasterH = fH;
-    fCurMapTransform = fCurTransform;
     const bool swap = (fCurTransform & kIOScaleSwapAxes) != 0;
-    fCurDesktopW = d && d->horizontalScaled ? d->horizontalScaled : (swap ? fH : fW);
-    fCurDesktopH = d && d->verticalScaled ? d->verticalScaled : (swap ? fW : fH);
-    IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
+    const NvU32 dw = d && d->horizontalScaled ? d->horizontalScaled : (swap ? fH : fW);
+    const NvU32 dh = d && d->verticalScaled ? d->verticalScaled : (swap ? fW : fH);
+    const bool repack = fCurHaveImage && fCurSurf && fCurKva;
+    if (!repack || !cursorPack(dw, dh)) {
+        if (repack) fCurHaveImage = false;
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(fCurStateLock);
+        fCurRasterW = fW;
+        fCurRasterH = fH;
+        fCurMapTransform = fCurTransform;
+        fCurDesktopW = dw; fCurDesktopH = dh;
+        if (fCurPointValid) mapCursorPointLocked(fCurX, fCurY);
+        IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
+    }
+    if (repack && fCursorCall && fModeSet && !fDpyLost && !fHidden && !surroundActive())
+        scheduleCall(fCursorCall, 0);
 }
+static constexpr unsigned kModeChangeGateMs = 2000;
+class NVRMBoundedGate {
+    IORecursiveLock *lock;
+    unsigned budget;
+    bool acquired = false;
+public:
+    explicit NVRMBoundedGate(unsigned milliseconds) : lock(startLock()), budget(milliseconds) {}
+    NVRMBoundedGate(const NVRMBoundedGate &) = delete;
+    NVRMBoundedGate &operator=(const NVRMBoundedGate &) = delete;
+    ~NVRMBoundedGate() { if (acquired) IORecursiveLockUnlock(lock); }
+
+    template <class Head>
+    IOReturn acquire(Head currentHead)
+    {
+        if (!lock) return kIOReturnNoMemory;
+        if (acquired) return kIOReturnSuccess;
+        const bool nested = IORecursiveLockHaveLock(lock);
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(budget, kMillisecondScale, &deadline);
+        acquired = nvrmTryUntil([&] {
+            if (!IORecursiveLockTryLock(lock)) return false;
+            const auto &head = currentHead();
+            if (!head.owner || head.owned()) return true;
+            IORecursiveLockUnlock(lock);
+            return false;
+        }, [](unsigned ms) { IOSleep(ms); }, nested ? 0u : budget, 2u,
+        [&] { return mach_absolute_time() >= deadline; });
+        if (acquired) return kIOReturnSuccess;
+        if (nested) return kIOReturnBusy;
+        return kIOReturnTimeout;
+    }
+};
+
 IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
 {
+    NVRMBoundedGate modeGate(kModeChangeGateMs);
+    const IOReturn admission = modeGate.acquire([this]() -> const auto & { return primaryGate(); });
+    if (admission != kIOReturnSuccess) {
+        FBLOG("fb%u mode 0x%x display gate unavailable 0x%x", fIndex, (unsigned)mode, (unsigned)admission);
+        return admission;
+    }
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
     if (fStandby) return kIOReturnOffline;
     if (depth < 0 || depth > maxDepth()) return kIOReturnUnsupportedMode;
@@ -4452,7 +4844,6 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
         result = fCurId == kModeId && depth == fModeDepth
             ? (applyMode() ? kIOReturnSuccess : kIOReturnError)
             : switchMode(kModeId, fBootMode, fBootW, fBootH, 0, false, false, depth);
-        if (result == kIOReturnSuccess) nvu_zero(&fCurDT, sizeof fCurDT);
     } else {
         int i = dtIndex(mode);
         if (i < 0) return kIOReturnUnsupportedMode;
@@ -4463,11 +4854,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
             if (!edidModeFor(&fDT[i], &m)) dtToKapi(&fDT[i], &m);
             NvU32 w = 0, h = 0; dtSurfaceSize(&fDT[i], &w, &h);
             const IODetailedTimingInformationV2 dt = fDT[i];
-            result = switchMode(mode, m, w, h, dt.scalerFlags & kIOScaleRotateFlags, dt.dynamicRange == kIODynamicRangeHDR10, false, depth);
-            if (result == kIOReturnSuccess) {
-                fCurDT = dt;
-                publishCursorGeometry(&dt);
-            }
+            result = switchMode(mode, m, w, h, dt.scalerFlags & kIOScaleRotateFlags, dt.dynamicRange == kIODynamicRangeHDR10, false, depth, &dt);
         }
     }
     if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
@@ -4905,7 +5292,8 @@ void NVRMNVDAFramebuffer::noteHdrFrame()
 }
 
 IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h,
-                                         UInt32 transform, bool hdr, bool testOnly, IOIndex depth)
+                                         UInt32 transform, bool hdr, bool testOnly, IOIndex depth,
+                                         const IODetailedTimingInformationV2 *cursorTiming)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnNoMemory;
     NVRMHeadGate primary(startLock(), primaryGate(), true);
@@ -4933,6 +5321,14 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
               (unsigned)id, w, h, pitch, (unsigned long long)pitch * h, (unsigned long long)fMemBytes);
         return kIOReturnNoMemory;
     }
+    const auto &raster = m.timings;
+    const NvU64 scalerLoad = nvrmScalerLoadMilliHz(raster.hVisible, raster.vVisible, w, h, raster.refreshRate);
+    if (const char *issue = nvrmScaledSurfaceIssue(fScalerLimits, fMemBytes, fPitchAlign, raster.hVisible,
+                                                   raster.vVisible, w, h, raster.refreshRate)) {
+        FBLOG("fb%u switchMode 0x%x: %ux%u -> %ux%u @%u mHz, %llu pixels/s: %s", fIndex, (unsigned)id,
+              w, h, raster.hVisible, raster.vVisible, raster.refreshRate, (unsigned long long)scalerLoad, issue);
+        return kIOReturnUnsupportedMode;
+    }
     struct NvKmsKapiCreateSurfaceParams sp = {};
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
     sp.width = w; sp.height = h;
@@ -4942,8 +5338,41 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
     if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
+    auto *shown = ns;
+    uint32_t keepArg = 0;
+    if (!testOnly) {
+        const int overrideValue = __atomic_load_n(&gModeKeepFront, __ATOMIC_RELAXED);
+        if (overrideValue == -1) {
+            if (!PE_parse_boot_argn("nvfbkeepfront", &keepArg, sizeof keepArg) || keepArg != 1) keepArg = 0;
+        } else if (overrideValue == 1) keepArg = 1;
+    }
+    if (nvrmKeepFrontSurface(keepArg != 0, fFrontSurf != nullptr, fFrontSurf == fSurf,
+                             fW, fH, w, h, fCurTransform, transform) &&
+        fModeSet && fSurf && fSubmissionSeen && fOwnsHead && fPowerOn && !fHeadSlept && !fDpyLost &&
+        !fStandby && !fSurBuilding && !fSurQuarantined && !fConsoleCopied && !fScanConsole &&
+        !fHdrActive && !fModeDepth && !depth && !want30 && !fScan30 && !fScanWant30 &&
+        fRasterW == m.timings.hVisible && fRasterH == m.timings.vVisible && fPitch == pitch &&
+        fFrontSurf != fRetiredSurf && fFrontSurf != fCopyRetiring && rmGpuReady()) {
+        const UInt64 frontEpoch = readFlipEpoch();
+        for (const auto &entry : fFlipCache) {
+            if (entry.surf != fFrontSurf || !entry.pin || entry.l10r || entry.epoch != frontEpoch ||
+                frontEpoch == (UInt64)kFlipEpochLimit || entry.w != w || entry.h != h ||
+                (entry.pitch & 3) || entry.pitch < w * 4 ||
+                (UInt64)entry.pitch * h > gAllocations.size(entry.mem, entry.cookie)) continue;
+            shown = entry.surf;
+            break;
+        }
+        if (shown == ns && copyPresentSupported()) {
+            for (const auto &slot : fCopyScanout) {
+                if (slot.surface != fFrontSurf || &slot == fCopyQueued || !slot.memory || !slot.kva ||
+                    slot.quarantinedSource || slot.width != w || slot.height != h || slot.pitch != pitch) continue;
+                shown = slot.surface;
+                break;
+            }
+        }
+    }
     NvBool ok = NV_FALSE;
-    for (int commit = 0; commit < (testOnly ? 1 : 2); commit++) {
+    for (int commit = 0; commit < (testOnly ? 1 : 2);) {
         nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
         cfg->headsMask = 1u << fHead;
         struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
@@ -4952,23 +5381,36 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         hr->modeSetConfig.mode = m;
         hr->flags.activeChanged = hr->flags.displaysChanged = hr->flags.modeChanged = NV_TRUE;
         struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
-        lr->config.surface = ns; lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
+        lr->config.surface = shown; lr->config.srcWidth = (NvU16)w; lr->config.srcHeight = (NvU16)h;
         lr->config.dstWidth = (NvU16)m.timings.hVisible; lr->config.dstHeight = (NvU16)m.timings.vVisible;
         lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE; lr->config.minPresentInterval = 1;
         lr->flags.surfaceChanged = lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
         nvrmUnownedHeadsOff(cfg);
         if (fModeDepth || fScan30) hr->flags.colorBpcChanged = NV_TRUE;   // reset an old 10-bpc link on an SDR mode
-        ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0, false, false, depth);
+        if (commit && shown != ns)
+            ok = submitConfig(cfg, rep, NV_TRUE, false, false, false, 0, false, true, depth);
+        else
+            ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0, false, false, depth);
         FBLOG("switchMode 0x%x: %s %ux%u -> raster %ux%u @%u mHz pclk %u rotation 0x%x -> %u (flipResult %d)", (unsigned)id,
               commit ? "COMMIT" : "test", w, h, m.timings.hVisible, m.timings.vVisible, m.timings.refreshRate,
               m.timings.pixelClockHz, (unsigned)transform, (unsigned)ok, (int)rep->flipResult);
+        if (!ok && !commit && shown != ns && !fSubmissionFaulted) {
+            shown = ns;
+            continue;
+        }
+        if (!ok && (w != raster.hVisible || h != raster.vVisible))
+            FBLOG("fb%u scaled mode 0x%x %s failed, %llu pixels/s, configured limit %llu, no limit inferred",
+                  fIndex, (unsigned)id, commit ? "commit" : "validation", (unsigned long long)scalerLoad,
+                  fScalerLimits.pixelsPerSecond);
         if (!ok) break;
+        ++commit;
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (testOnly) {
         fKms->destroySurface(fDev, ns);
         return ok ? kIOReturnSuccess : kIOReturnUnsupportedMode;
     }
+    if (!ok && fSubmissionFaulted && shown != ns) fKms->destroySurface(fDev, ns);
     if (!ok) { if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns); return kIOReturnUnsupportedMode; }
     struct NvKmsKapiSurface *old = fSurf;
     fHdrActive = hdr;
@@ -4976,8 +5418,13 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     fScanWant30 = want30 && !tenBit && !fScanConsole;
     fScanDemoted = want30 && fScanConsole;
     if (managesScanoutCopy()) ++fScanoutGeneration;
-    fSurf = ns; fFrontSurf = ns; fMode = m; fW = w; fH = h; fPitch = pitch;
+    if (shown != ns) __atomic_fetch_add(&gModeKeptFrames, 1, __ATOMIC_RELAXED);
+    fSurf = ns; fFrontSurf = shown; fMode = m; fW = w; fH = h; fPitch = pitch;
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible;
+#if NVRMFB_WAKE_MODE_REMAP
+    __atomic_store_n(&fWakeModeDeadline, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fWakeModeSink, 0, __ATOMIC_RELAXED);
+#endif
     fCurId = id; fModeDepth = depth; fModeSet = true; fModeSwitches++;
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
@@ -4987,7 +5434,9 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         fCurTransform = fRotationEnabled ? transform : 0;
         IOSimpleLockUnlockEnableInterrupt(fCurStateLock, state);
     }
-    publishCursorGeometry(nullptr);
+    if (cursorTiming) fCurDT = *cursorTiming;
+    else if (id == kModeId) nvu_zero(&fCurDT, sizeof fCurDT);
+    publishCursorGeometry(cursorTiming);
     if (old && old != ns) fKms->destroySurface(fDev, old);
     if (fRetiredSurf) { fKms->destroySurface(fDev, fRetiredSurf); fRetiredSurf = nullptr; }
     {
@@ -5053,6 +5502,11 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
             dtToKapi(d, &m);
             if (!fKms->validateDisplayMode(fDev, fDisplay, &m)) why = "NVKMS validateDisplayMode refused the raster (not an EDID mode)";
         }
+        if (!why && !fRotationEnabled && d->horizontalScaled && d->verticalScaled && !dtIsCurrent(*d)) {
+            const auto &k = m.timings;
+            why = nvrmScaledSurfaceIssue(fScalerLimits, fMemBytes, fPitchAlign, k.hVisible, k.vVisible,
+                                         d->horizontalScaled, d->verticalScaled, k.refreshRate);
+        }
     }
     if (fValidateCalls <= 48 || why == nullptr)
         FBLOG("fb%u validateDetailedTiming #%u id 0x%x %ux%u%s%ux%u rotation 0x%x pclk %llu -> %s", fIndex, fValidateCalls, (unsigned)d->detailedTimingModeID,
@@ -5088,7 +5542,19 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     for (unsigned i = 0; i < array->getCount() && n < kMaxMacTimings; i++) {
         OSData *data = OSDynamicCast(OSData, array->getObject(i));
         if (!data || data->getLength() < sizeof(IODetailedTimingInformationV2)) { bad++; continue; }
-        nvu_copy(&fDT[n++], data->getBytesNoCopy(), sizeof(IODetailedTimingInformationV2));
+        auto &candidate = fDT[n];
+        nvu_copy(&candidate, data->getBytesNoCopy(), sizeof candidate);
+        if (!fRotationEnabled && (candidate.horizontalScaled || candidate.verticalScaled) && !dtIsCurrent(candidate)) {
+            struct NvKmsKapiDisplayMode m = {};
+            if (fScalerLimits.pixelsPerSecond && !edidModeFor(&candidate, &m)) dtToKapi(&candidate, &m);
+            if (nvrmScaledSurfaceIssue(fScalerLimits, fMemBytes, fPitchAlign,
+                                       candidate.horizontalActive, candidate.verticalActive,
+                                       candidate.horizontalScaled, candidate.verticalScaled, m.timings.refreshRate)) {
+                bad++;
+                continue;
+            }
+        }
+        ++n;
     }
     const unsigned fromMac = n;
     publishRotatedSizes();
@@ -5097,6 +5563,9 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     fNDT = n;
     setProperty(kIOFBDetailedTimingsKey, array);
     fBootInDT = false;
+#if NVRMFB_WAKE_MODE_REMAP
+    remapWakeTiming(fromMac);
+#endif
     if (fRotationEnabled && fCurId != kModeId && fModeSet) {
         const IODisplayModeID previousId = fCurId;
         const int previous = dtIndex(previousId);
@@ -5279,12 +5748,16 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             info->flags = kIODetailedTimingValid;
             if (rotated) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
             nvu_copy(&info->detailedInfo.v2, &d, sizeof d);
-            FBLOG("getTimingInfoForDisplayMode(%d) -> detailed %ux%u pclk %u Hz total %ux%u (%u mHz)", (int)mode,
+#ifdef FBLOGV
+            FBLOGV("getTimingInfoForDisplayMode(%d) -> detailed %ux%u pclk %u Hz total %ux%u (%u mHz)", (int)mode,
                   t.hVisible, t.vVisible, t.pixelClockHz, t.hTotal, t.vTotal, t.refreshRate);
+#endif
             return kIOReturnSuccess;
         }
     }
-    FBLOG("getTimingInfoForDisplayMode(%d) -> success", (int)mode);
+#ifdef FBLOGV
+    FBLOGV("getTimingInfoForDisplayMode(%d) -> success", (int)mode);
+#endif
     return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
@@ -5310,7 +5783,9 @@ IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex 
         strlcpy(pi->pixelFormat, kIO30BitDirectPixels, sizeof pi->pixelFormat);
     }
     pi->flags = 0;
-    FBLOG("getPixelInformation 0x%x ap %d -> %ux%u bytesPerRow %u", (unsigned)mode, (int)aperture, pw, ph, pp);
+#ifdef FBLOGV
+    FBLOGV("getPixelInformation 0x%x ap %d -> %ux%u bytesPerRow %u", (unsigned)mode, (int)aperture, pw, ph, pp);
+#endif
     return kIOReturnSuccess;
 }
 IOService *NVRMNVDAFramebuffer::pciNub()
@@ -5402,6 +5877,36 @@ static int gCopyPresentGpu = NVRM_COPY_GPU_DEFAULT != 0;
 static bool gCopyPresentGpuFaulted;
 static SInt64 gCopyPresentGpuCompleted, gCopyPresentGpuQuarantined;
 static SInt64 gCopyPresentGpuUsec, gCopyPresentGpuHead[8];
+#if defined(NVRMFB_VBL_REQUESTS)
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_request_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblRequestMask, 0,
+           "Honor IOGraphics VBL requests for heads selected by bits zero and one");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vbl_queue_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblQueueMask, 0,
+           "Defer only requested hardware VBL edges on selected heads");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_skipped_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].skipped, "Hardware VBL edges masked before queuing a worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_unarmed_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].unarmed, "Hardware VBL workers handling an enabled request without a matching edge");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_skipped_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].skipped, "Hardware VBL edges masked before queuing a worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_unarmed_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].unarmed, "Hardware VBL workers handling an enabled request without a matching edge");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_enables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].enables, "VBL enable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_disables_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].disables, "VBL disable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_forwarded_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].forwarded, "VBL notifications sent to IOGraphics");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_masked_h0, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[0].masked, "VBL notifications suppressed at the consumer request");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_enables_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].enables, "VBL enable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_disables_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].disables, "VBL disable requests");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_forwarded_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].forwarded, "VBL notifications sent to IOGraphics");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vbl_masked_h1, CTLFLAG_RD | CTLFLAG_LOCKED,
+            &gVblRequests[1].masked, "VBL notifications suppressed at the consumer request");
+#endif
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_copy_present_gpu, CTLFLAG_RW | CTLFLAG_LOCKED,
            &gCopyPresentGpu, 0, "copy pitch-matched compositor frames directly into the private scanout");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_copy_present_gpu_completed, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -5469,6 +5974,8 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vramtest, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vramtest_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramTestMode, 0, "1 = release without the kernel unmap");
 static int gFlipInterval = 1;
 // gFlipLatch and the counters are defined above submitConfig, where the completion wait drives them.
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_keep_front, CTLFLAG_RW | CTLFLAG_LOCKED, &gModeKeepFront, 0, "Keep compatible front on a mode change (1 on, 0 off, -1 follow nvfbkeepfront, default off)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_kept_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &gModeKeptFrames, 0, "Mode changes completed while keeping a compatible front");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatch, 0, "1 = a committed flip waits for its completion before a surface retires (0 = debug bypass, 2 = deferred: the next submit verifies it)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_auto, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatchAuto, 0, "1 = at 143 Hz and above latch mode 1 runs as 2 (deferred); 0 = always wait");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_deferred, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchDeferred, 0, "flips verified by the next submit instead of waited for");
@@ -5494,11 +6001,26 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, (
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipN, "pure flips timed");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
 static int gVramPrezero = 1;
+static int gVramReclaim = 1;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_reclaim, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramReclaim, 0, "1 = reclaim unused pre-zeroed blocks on foreground KMS allocation failure and throttle refills");
+static SInt64 gCntVramAllocFailed, gCntVramReclaimBytes, gCntVramRetryOk, gCntVramRetryFailed;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_alloc_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntVramAllocFailed, "failed foreground KMS allocations, excluding pressure retries");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_reclaim_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntVramReclaimBytes, "unused pre-zeroed VRAM freed after foreground KMS allocation failures");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_retry_ok, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntVramRetryOk, "pressure retries that obtained a KMS allocation before mapping");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_retry_failed, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntVramRetryFailed, "pressure retries that failed KMS allocation");
 static SInt64 gCntPrezeroHits, gCntPrezeroMisses, gCntPrezeroRefills, gCntPrezeroDrained, gCntPrezeroEvicted;
 static SInt64 gCntPrezeroBlocked, gCntPrezeroBlockedZeroCold;
 static SInt64 gLastPrezeroBlockedColdSlots, gLastPrezeroBlockedColdBytes;
 static SInt64 gPrezeroPoolSlots, gPrezeroPoolBytes, gPrezeroMaxSlotsSeen, gPrezeroMaxBytesSeen;
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_prezero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPrezero, 0, "1 = pre-zero fresh VRAM blocks off-lock for hot surface sizes (0 disables and drains)");
+static SInt64 gCntPrezeroPrimed;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_primed, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroPrimed, "Fresh display-size spares stored by a background prime");
+static SInt64 gCntPrezeroPrimeHits;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_prime_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroPrimeHits, "VRAM grants served from a preemptively prepared spare");
+static SInt64 gCntPrezeroDisplayHits;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_display_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroDisplayHits, "Fresh VRAM grants matching the eligible display size");
+static SInt64 gCntPrezeroDisplayMisses;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_display_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroDisplayMisses, "Misses at the eligible display size");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroHits, "vramGrant hits served from fresh pre-zeroed supply");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroMisses, "eligible vramGrant misses that ran foreground zeroing");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_refills, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroRefills, "fresh blocks pre-zeroed off-lock by background worker");
@@ -5522,8 +6044,17 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_reclaim);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_alloc_failed);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_reclaim_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_retry_ok);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_retry_failed);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_hits); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_misses);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_primed);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_prime_hits);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_display_hits);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_display_misses);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_refills); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_drained);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_evicted);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked);
@@ -5538,6 +6069,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_keep_front);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_kept_frames);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred);
@@ -5549,6 +6082,22 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu);
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_completed);
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_quarantined);
+#if defined(NVRMFB_VBL_REQUESTS)
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_request_mask);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_queue_mask);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_skipped_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_unarmed_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_skipped_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_unarmed_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_enables_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_disables_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_forwarded_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_masked_h0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_enables_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_disables_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_forwarded_h1);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vbl_masked_h1);
+#endif
     sysctl_register_oid(&sysctl__debug_nvrmfb_copy_present_gpu_us);
 #define COPY_HEAD_OIDS(n) &sysctl__debug_nvrmfb_copy_present_latched_h##n, &sysctl__debug_nvrmfb_copy_present_gpu_h##n
     struct sysctl_oid *headCounters[] = {
@@ -5567,6 +6116,42 @@ static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
     }
 }
 
+// Called only for eligible, aligned requests while the pool lock is held.
+bool NVRMNVDAFramebuffer::wideRequestLocked(NvU64 size, NVPrezeroSlot &hit)
+{
+    // Prefer an existing exact spare, even after a one-off size displaced
+    // its lookup history. The worker alone retires unused cold spares.
+    int selected = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (fWide[i].spare.size == size) { selected = i; break; }
+        if (fWide[i].size == size) selected = i;
+    }
+    if (selected < 0) selected = fWide[0].stamp <= fWide[1].stamp ? 0 : 1;
+    WideDemand &entry = fWide[selected];
+    const bool repeated = entry.size == size;
+    entry.size = size;
+    entry.stamp = ++fWideTick;
+    if (entry.spare.size == size) {
+        hit = entry.spare;
+        entry.spare = {};
+        OSAddAtomic64(-1, &gPrezeroPoolSlots);
+        OSAddAtomic64(-(SInt64)size, &gPrezeroPoolBytes);
+    }
+    entry.pending = (repeated || hit.mem) && prezeroRefillAllowedLocked();
+    return entry.pending;
+}
+
+int NVRMNVDAFramebuffer::widePickLocked() const
+{
+    if (!prezeroRefillAllowedLocked()) return -1;
+    int idx = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (fWide[i].pending && wideEligible(fWide[i].size) &&
+            (idx < 0 || fWide[i].stamp > fWide[idx].stamp)) idx = i;
+    }
+    return idx;
+}
+
 bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
 {
     const unsigned maxBuckets = prezeroMaxBuckets();
@@ -5576,12 +6161,52 @@ bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
     return false;
 }
 
+void NVRMNVDAFramebuffer::prezeroNoteDisplayLocked()
+{
+    const NvU64 bytes = ((NvU64)fPitch * fH + 0xffffull) & ~0xffffull;
+    const bool nativeQHD = fBarLen >= kPrezeroLargeBar1 && fW == 2560 && fH == 1440 && fPitch == 2560 * 4;
+    const NvU64 target = (nativeQHD || bytes >= (16ull << 20)) && bytes <= prezeroMaxBlock() &&
+                         bytes <= prezeroMaxBytes() / 4 ? bytes : 0;
+    if (target != fPrezeroDisplayBytes) fPrezeroDisplayBurst = true;
+    fPrezeroDisplayBytes = target;
+}
+
+unsigned NVRMNVDAFramebuffer::prezeroTargetLocked(NvU64 size) const
+{
+    const unsigned full = prezeroPerBucket();
+    return size == fPrezeroDisplayBytes && !fPrezeroDisplayBurst ? full / 2 : full;
+}
+
+unsigned NVRMNVDAFramebuffer::prezeroRefillSlotsLocked() const
+{
+    const unsigned slots = prezeroMaxSlots();
+    return !fPrezeroDisplayBurst && prezeroIsHotSizeLocked(fPrezeroDisplayBytes)
+         ? slots - (prezeroPerBucket() - prezeroTargetLocked(fPrezeroDisplayBytes)) : slots;
+}
+
+bool NVRMNVDAFramebuffer::prezeroLastDisplayFitsLocked(NvU64 size, unsigned have) const
+{
+    return !have && size && size == fPrezeroDisplayBytes && !fPrezeroDisplayBurst &&
+           fPrezeroCount < prezeroMaxSlots() && size <= prezeroMaxBlock() &&
+           size <= prezeroMaxBytes() / 4 && fPrezeroBytes <= prezeroMaxBytes() - size;
+}
+
+bool NVRMNVDAFramebuffer::prezeroReplaceableLocked(NvU64 size, bool &keptDisplay) const
+{
+    if (!keptDisplay && size == fPrezeroDisplayBytes) {
+        keptDisplay = true;
+        return false;
+    }
+    return !prezeroIsHotSizeLocked(size);
+}
+
 void NVRMNVDAFramebuffer::prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const
 {
     unsigned slots = 0;
     NvU64 bytes = 0;
+    bool keptDisplay = false;
     for (unsigned i = 0; i < fPrezeroCount; i++) {
-        if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
+        if (prezeroReplaceableLocked(fPrezeroSlots[i].size, keptDisplay)) {
             slots++;
             bytes += fPrezeroSlots[i].size;
         }
@@ -5590,18 +6215,25 @@ void NVRMNVDAFramebuffer::prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *
     if (coldBytesOut) *coldBytesOut = bytes;
 }
 
-NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const
+bool NVRMNVDAFramebuffer::prezeroRefillAllowedLocked() const
 {
+    return !fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, (volatile SInt32 *)&fStopping)
+        && (!fPrezeroRefillAfter || !gVramReclaim || mach_absolute_time() >= fPrezeroRefillAfter);
+}
+
+NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked, bool *prime) const
+{
+    if (prime) *prime = false;
     if (needEvictOut) *needEvictOut = false;
-    if (fPrezeroSuspended || !gVramPrezero || OSAddAtomic(0, (volatile SInt32 *)&fStopping)) return 0;
+    if (!prezeroRefillAllowedLocked()) return 0;
 
     NvU64 hottestWant = 0;
     uint64_t hottestStamp = 0;
+    unsigned hottestHave = 0;
     NvU64 fitWant = 0;
     uint64_t fitStamp = 0;
     const unsigned maxBuckets = prezeroMaxBuckets();
-    const unsigned perBucket = prezeroPerBucket();
-    const unsigned maxSlots = prezeroMaxSlots();
+    const unsigned maxSlots = prezeroRefillSlotsLocked();
     const NvU64 maxBlock = prezeroMaxBlock();
     const NvU64 maxBytes = prezeroMaxBytes();
     for (unsigned b = 0; b < maxBuckets; b++) {
@@ -5609,11 +6241,12 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
         if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= perBucket) continue;
+        if (have >= prezeroTargetLocked(sz)) continue;
         const uint64_t st = fPrezeroBuckets[b].stamp;
         if (!hottestWant || st > hottestStamp) {
             hottestWant = sz;
             hottestStamp = st;
+            hottestHave = have;
         }
         if (fPrezeroCount < maxSlots && fPrezeroBytes + sz <= maxBytes) {
             if (!fitWant || st > fitStamp) {
@@ -5623,6 +6256,18 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
         }
     }
 
+    const NvU64 display = fPrezeroDisplayBytes;
+    if (display && fPrezeroTick && display <= maxBlock && display <= maxBytes / 4 &&
+        fPrezeroCount && fPrezeroCount < maxSlots && fPrezeroBytes <= maxBytes - display &&
+        (!hottestWant || hottestHave) && !prezeroIsHotSizeLocked(display)) {
+        bool present = false;
+        for (unsigned i = 0; i < fPrezeroCount; ++i)
+            if (fPrezeroSlots[i].size == display) { present = true; break; }
+        if (!present) {
+            if (prime) *prime = true;
+            return display;
+        }
+    }
     if (!hottestWant) return 0;
     if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) {
         return hottestWant;
@@ -5631,6 +6276,7 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
     unsigned coldSlots = 0;
     NvU64 coldBytes = 0;
     prezeroCountColdLocked(&coldSlots, &coldBytes);
+    if (!coldSlots && prezeroLastDisplayFitsLocked(hottestWant, hottestHave)) return hottestWant;
     if (recordBlocked || !coldSlots) {
         OSAddAtomic64(1, &gCntPrezeroBlocked);
         __atomic_store_n(&gLastPrezeroBlockedColdSlots, (SInt64)coldSlots, __ATOMIC_RELAXED);
@@ -5647,13 +6293,12 @@ NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool record
 bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
 {
     if (!victimOut) return false;
-    if (fPrezeroSuspended || !gVramPrezero || OSAddAtomic(0, (volatile SInt32 *)&fStopping)) return false;
+    if (!prezeroRefillAllowedLocked()) return false;
 
     NvU64 hottestWant = 0;
     uint64_t hottestStamp = 0;
     const unsigned maxBuckets = prezeroMaxBuckets();
-    const unsigned perBucket = prezeroPerBucket();
-    const unsigned maxSlots = prezeroMaxSlots();
+    const unsigned maxSlots = prezeroRefillSlotsLocked();
     const NvU64 maxBlock = prezeroMaxBlock();
     const NvU64 maxBytes = prezeroMaxBytes();
     for (unsigned b = 0; b < maxBuckets; b++) {
@@ -5661,7 +6306,7 @@ bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
         if (!sz || sz > maxBlock) continue;
         unsigned have = 0;
         for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
-        if (have >= perBucket) continue;
+        if (have >= prezeroTargetLocked(sz)) continue;
         if (!hottestWant || fPrezeroBuckets[b].stamp > hottestStamp) {
             hottestWant = sz;
             hottestStamp = fPrezeroBuckets[b].stamp;
@@ -5670,8 +6315,9 @@ bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
     if (!hottestWant) return false;
     if (fPrezeroCount < maxSlots && fPrezeroBytes + hottestWant <= maxBytes) return false;
 
+    bool keptDisplay = false;
     for (unsigned i = 0; i < fPrezeroCount; i++) {
-        if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
+        if (prezeroReplaceableLocked(fPrezeroSlots[i].size, keptDisplay)) {
             const NVPrezeroSlot s = fPrezeroSlots[i];
             *victimOut = s;
             fPrezeroSlots[i] = fPrezeroSlots[--fPrezeroCount];
@@ -5694,7 +6340,7 @@ bool NVRMNVDAFramebuffer::prezeroDrain(bool suspendAndWait)
         fPrezeroSuspended = true;
         while (fPrezeroWorking) IOLockSleep(fPrezeroLock, &fPrezeroWorking, THREAD_UNINT);
     }
-    empty = (fPrezeroCount == 0);
+    empty = (fPrezeroCount == 0 && !wideCountLocked());
     gateLock = fPrezeroGateLock;
     IOLockUnlock(fPrezeroLock);
     if (empty) return true;
@@ -5706,22 +6352,62 @@ bool NVRMNVDAFramebuffer::prezeroDrain(bool suspendAndWait)
     return ok;
 }
 
+bool NVRMNVDAFramebuffer::prezeroReclaimUnderGate(NvU64 want)
+{
+    if (!want || !fPrezeroLock || !gVramReclaim) return false;
+    IOLockLock(fPrezeroLock);
+    clock_interval_to_deadline(5, kSecondScale, &fPrezeroRefillAfter);
+    const NvU64 total = fPrezeroBytes + wideBytesLocked();
+    const bool canDrain = total && !fPrezeroSuspended && gVramPrezero
+        && !OSAddAtomic(0, &fStopping) && !fSysSlept && fKms && fDev
+        && mach_absolute_time() >= fPrezeroReclaimAfter;
+    NvU64 target = want < total ? want : total;
+    if (target > (64ull << 20)) target = 64ull << 20;
+    if (canDrain) clock_interval_to_deadline(500, kMillisecondScale, &fPrezeroReclaimAfter);
+    IOLockUnlock(fPrezeroLock);
+    if (!canDrain) return false;
+
+    NvU64 released = 0;
+    if (!prezeroDrainCountedUnderGate(target, &released) || !released) return false;
+    OSAddAtomic64((SInt64)released, &gCntVramReclaimBytes);
+    IOLockLock(fPrezeroLock);
+    const bool canRetry = !fPrezeroSuspended && gVramReclaim && gVramPrezero && !OSAddAtomic(0, &fStopping)
+        && !fSysSlept && fKms && fDev;
+    IOLockUnlock(fPrezeroLock);
+    return canRetry;
+}
+
 bool NVRMNVDAFramebuffer::prezeroDrainUnderGate(NvU64 minBytes)
 {
+    return prezeroDrainCountedUnderGate(minBytes, nullptr);
+}
+
+bool NVRMNVDAFramebuffer::prezeroDrainCountedUnderGate(NvU64 minBytes, NvU64 *released)
+{
+    if (released) *released = 0;
     if (!fPrezeroLock) return true;
     NVPrezeroSlot gone[kPrezeroMaxSlotsCap];
     unsigned n = 0;
     NvU64 drainedBytes = 0;
     IOLockLock(fPrezeroLock);
-    if (minBytes == 0) {
-        n = fPrezeroCount;
-        drainedBytes = fPrezeroBytes;
-        for (unsigned i = 0; i < n; i++) gone[i] = fPrezeroSlots[i];
-        fPrezeroCount = 0;
-        fPrezeroBytes = 0;
-    } else if (minBytes > fPrezeroBytes) {
+    if (minBytes > fPrezeroBytes + wideBytesLocked()) {
         IOLockUnlock(fPrezeroLock);
         return false;
+    }
+    // Prefer returning the optional large reserves before ordinary blocks.
+    for (auto &entry : fWide) {
+        if (minBytes && drainedBytes >= minBytes) break;
+        if (entry.spare.mem) {
+            gone[n++] = entry.spare;
+            drainedBytes += entry.spare.size;
+        }
+        entry = {};
+    }
+    if (minBytes == 0) {
+        drainedBytes += fPrezeroBytes;
+        for (unsigned i = 0; i < fPrezeroCount; i++) gone[n++] = fPrezeroSlots[i];
+        fPrezeroCount = 0;
+        fPrezeroBytes = 0;
     } else {
         unsigned i = 0;
         while (i < fPrezeroCount && drainedBytes < minBytes) {
@@ -5753,6 +6439,7 @@ bool NVRMNVDAFramebuffer::prezeroDrainUnderGate(NvU64 minBytes)
         OSAddAtomic64(-(SInt64)gone[i].size, &gVramMappedBytes);
         OSAddAtomic64(1, &gCntPrezeroDrained);
     }
+    if (released) *released = drainedBytes;
     return (minBytes == 0) || (drainedBytes >= minBytes);
 }
 
@@ -5763,14 +6450,32 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
     NVRMCallReference callRef(me);
     if (!me->fPrezeroLock) return;
 
-    bool needEvict = false;
+    bool needEvict = false, prime = false;
+    PrezeroBatch batch;
     NvU64 want = 0;
     IORecursiveLock *gateLock = nullptr;
 
     IOLockLock(me->fPrezeroLock);
     if (me->fPrezeroWorking) { IOLockUnlock(me->fPrezeroLock); return; }
-    want = me->prezeroPickNextLocked(&needEvict, true);
+    const int wide = me->widePickLocked();
+    if (wide >= 0) {
+        want = me->fWide[wide].size;
+        me->fWide[wide].pending = false;
+        batch.remaining = want;
+        batch.blocks = 1;
+    } else {
+        want = me->prezeroPickNextLocked(&needEvict, true, &prime);
+    }
     if (!want && !needEvict) { IOLockUnlock(me->fPrezeroLock); return; }
+    // Four 2560x1440 buffers take 56.25 MiB. Only actual consecutive demand
+    // before a worker turn can raise the 36 MiB limit. Never synthesize demand
+    // for speculative spares or unrelated buckets, or exceed 64 MiB/4 blocks.
+    if (!prime && want && want == me->fPrezeroPendingSize &&
+        me->fPrezeroPendingCount >= 2 && want <= me->prezeroMaxBlock()) {
+        const NvU64 demand = want * me->fPrezeroPendingCount;
+        if (demand > batch.remaining) batch.remaining = demand < (64ull << 20) ? demand : (64ull << 20);
+    }
+    if (wide < 0) me->fPrezeroPendingCount = 0;
     gateLock = me->fPrezeroGateLock;
     me->fPrezeroWorking = true;
     IOLockUnlock(me->fPrezeroLock);
@@ -5786,23 +6491,29 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
 
     const unsigned maxSlots = me->prezeroMaxSlots();
     const NvU64 maxBytes = me->prezeroMaxBytes();
+    const bool limited = me->fBarLen >= kPrezeroLargeBar1;
     unsigned evictAttempts = 0;
     bool havePlan = true;
     bool blockedRecorded = needEvict;
     for (unsigned step = 0; step < maxSlots; step++) {
+        if (limited && (!batch.blocks || !batch.remaining)) break;
         for (;;) {
             if (!havePlan) {
                 needEvict = false;
                 IOLockLock(me->fPrezeroLock);
-                want = me->prezeroPickNextLocked(&needEvict, !blockedRecorded);
+                want = me->prezeroPickNextLocked(&needEvict, !blockedRecorded, &prime);
                 IOLockUnlock(me->fPrezeroLock);
                 if (needEvict) blockedRecorded = true;
             }
             havePlan = false;
             if (!needEvict) break;
+            if (limited && (evictAttempts >= 4 || step != 0)) {
+                want = 0;
+                break;
+            }
             if (evictAttempts >= maxSlots) {
                 IOLockLock(me->fPrezeroLock);
-                want = me->prezeroPickNextLocked(nullptr, false);
+                want = me->prezeroPickNextLocked(nullptr, false, &prime);
                 IOLockUnlock(me->fPrezeroLock);
                 break;
             }
@@ -5825,7 +6536,7 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         }
         blockedRecorded = false;
         if (!want) break;
-
+        if (limited && !batch.consume(want)) break;
         const NvU64 allocSize = want;
         struct NvKmsKapiFunctionsTable *allocKms = nullptr;
         struct NvKmsKapiDevice *allocDev = nullptr;
@@ -5835,7 +6546,25 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
         {
             IORecursiveLockLock(gateLock);
             bool ok = false;
-            if (!OSAddAtomic(0, &me->fStopping) && !me->fSysSlept && me->fKms && me->fDev
+            IOLockLock(me->fPrezeroLock);
+            const bool refill = me->prezeroRefillAllowedLocked() &&
+                (wide < 0 || (me->wideEligible(allocSize) && me->fWide[wide].size == allocSize));
+            NVPrezeroSlot cold = {};
+            if (wide >= 0 && refill && !me->fSysSlept) {
+                cold = me->fWide[wide].spare;
+                me->fWide[wide].spare = {};
+            }
+            IOLockUnlock(me->fPrezeroLock);
+            if (cold.mem) {
+                cold.kms->unmapMemory(cold.dev, cold.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, cold.kva);
+                cold.kms->freeMemory(cold.dev, cold.mem);
+                OSAddAtomic64(-(SInt64)cold.size, &gVramMappedBytes);
+                OSAddAtomic64(-1, &gPrezeroPoolSlots);
+                OSAddAtomic64(-(SInt64)cold.size, &gPrezeroPoolBytes);
+                OSAddAtomic64(1, &gCntPrezeroDrained);
+                OSAddAtomic64(1, &gCntPrezeroEvicted);
+            }
+            if (refill && !me->fSysSlept && me->fKms && me->fDev
                 && me->fBarLen >= kPrezeroMinBar1 && gVramPrezero) {
                 const SInt64 budget = (SInt64)nvrmSurfaceBudget(me->fBarLen, gVramDisplayBytes);
                 const SInt64 cap = (budget * 3) / 4;
@@ -5852,6 +6581,11 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
                     mp.compressible   = &compressible;
                     struct NvKmsKapiMemory *m = me->fKms->allocateMemory(me->fDev, &mp);
                     if (!m) {
+                        if (gVramReclaim) {
+                            IOLockLock(me->fPrezeroLock);
+                            clock_interval_to_deadline(5, kSecondScale, &me->fPrezeroRefillAfter);
+                            IOLockUnlock(me->fPrezeroLock);
+                        }
                         OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
                     } else {
                         void *k = nullptr;
@@ -5888,16 +6622,27 @@ void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_
 
         bool stored = false;
         IOLockLock(me->fPrezeroLock);
-        if (live && !me->fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, &me->fStopping)
-            && me->fPrezeroCount < maxSlots && me->fPrezeroBytes + allocSize <= maxBytes) {
+        if (live && me->prezeroRefillAllowedLocked()
+            && (!prime || me->fPrezeroDisplayBytes == allocSize)
+            && (wide >= 0 ? (me->wideEligible(allocSize) && me->fWide[wide].size == allocSize &&
+                             !me->fWide[wide].spare.mem)
+                          : (me->fPrezeroCount < maxSlots && me->fPrezeroBytes + allocSize <= maxBytes))) {
             me->fPrezeroGateLock = gateLock;
-            me->fPrezeroSlots[me->fPrezeroCount++] = {allocKms, allocDev, mem, kva, phys, allocSize};
-            me->fPrezeroBytes += allocSize;
+            NVPrezeroSlot fresh = {allocKms, allocDev, mem, kva, phys, allocSize};
+            if (wide >= 0) {
+                me->fWide[wide].spare = fresh;
+                me->fWide[wide].pending = false;
+            } else {
+                fresh.primed = prime;
+                if (prime) OSAddAtomic64(1, &gCntPrezeroPrimed);
+                me->fPrezeroSlots[me->fPrezeroCount++] = fresh;
+                me->fPrezeroBytes += allocSize;
+            }
             OSAddAtomic64(1, &gCntPrezeroRefills);
             OSAddAtomic64(1, &gPrezeroPoolSlots);
             OSAddAtomic64((SInt64)allocSize, &gPrezeroPoolBytes);
-            prezeroUpdateMax(&gPrezeroMaxSlotsSeen, (SInt64)me->fPrezeroCount);
-            prezeroUpdateMax(&gPrezeroMaxBytesSeen, (SInt64)me->fPrezeroBytes);
+            prezeroUpdateMax(&gPrezeroMaxSlotsSeen, (SInt64)(me->fPrezeroCount + me->wideCountLocked()));
+            prezeroUpdateMax(&gPrezeroMaxBytesSeen, (SInt64)(me->fPrezeroBytes + me->wideBytesLocked()));
             stored = true;
         }
         IOLockUnlock(me->fPrezeroLock);
@@ -5929,16 +6674,23 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     if (!gVramPrezero) {
         prezeroDrainUnderGate();
-    } else if (fBarLen >= kPrezeroMinBar1 && want <= prezeroMaxBlock() && fPrezeroLock) {
+    } else if (fBarLen >= kPrezeroMinBar1 && (want <= prezeroMaxBlock() || wideEligible(want)) && fPrezeroLock) {
         const unsigned maxBuckets = prezeroMaxBuckets();
-        const unsigned perBucket = prezeroPerBucket();
-        const unsigned maxSlots = prezeroMaxSlots();
         const NvU64 maxBytes = prezeroMaxBytes();
         NVPrezeroSlot hit = {};
-        bool gotHit = false;
+        bool gotHit = false, displayRequest = false;
         bool needRefill = false;
         IOLockLock(fPrezeroLock);
-        if (!fPrezeroSuspended) {
+        if (!fPrezeroSuspended && wideEligible(want)) {
+            needRefill = wideRequestLocked(want, hit) && !fPrezeroWorking;
+            gotHit = hit.mem != nullptr;
+        } else if (!fPrezeroSuspended) {
+            prezeroNoteDisplayLocked();
+            if (fPrezeroPendingSize != want) {
+                fPrezeroPendingSize = want;
+                fPrezeroPendingCount = 0;
+            }
+            if (fPrezeroPendingCount < 4) ++fPrezeroPendingCount;
             const uint64_t tick = ++fPrezeroTick;
             int bIdx = -1, emptyIdx = -1, oldestIdx = 0;
             for (unsigned b = 0; b < maxBuckets; b++) {
@@ -5964,14 +6716,19 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     sameAfter++;
                 }
             }
-            if (!fPrezeroWorking && sameAfter < perBucket) {
-                if (fPrezeroCount < maxSlots && fPrezeroBytes + want <= maxBytes) {
+            displayRequest = want == fPrezeroDisplayBytes;
+            if (displayRequest) {
+                if (bIdx < 0) fPrezeroDisplayBurst = !gotHit;
+                else if (sameAfter <= 1) fPrezeroDisplayBurst = true;
+            }
+            if (!fPrezeroWorking && sameAfter < prezeroTargetLocked(want) && prezeroRefillAllowedLocked()) {
+                if (fPrezeroCount < prezeroRefillSlotsLocked() && fPrezeroBytes + want <= maxBytes) {
                     needRefill = true;
                 } else {
                     unsigned coldSlots = 0;
                     NvU64 coldBytes = 0;
                     prezeroCountColdLocked(&coldSlots, &coldBytes);
-                    if (coldSlots > 0) {
+                    if (coldSlots > 0 || prezeroLastDisplayFitsLocked(want, sameAfter)) {
                         needRefill = true;
                     } else {
                         OSAddAtomic64(1, &gCntPrezeroBlocked);
@@ -6010,10 +6767,13 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 r->mappedTotal = (unsigned long long)(OSAddAtomic64(0, &gVramMappedBytes) + gVramParkedBytes);
                 fVramGrants++;
                 OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)hit.size, &gCntGrantBytes);
+                if (hit.primed) OSAddAtomic64(1, &gCntPrezeroPrimeHits);
+                if (displayRequest) OSAddAtomic64(1, &gCntPrezeroDisplayHits);
                 OSAddAtomic64(1, &gCntPrezeroHits);
                 return true;
             }
         } else {
+            if (displayRequest) OSAddAtomic64(1, &gCntPrezeroDisplayMisses);
             OSAddAtomic64(1, &gCntPrezeroMisses);
         }
     }
@@ -6056,7 +6816,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
 
-    for (int attempt = 0; attempt < 8 && !mem; attempt++) {
+    const auto allocateSurface = [this, want]() {
         struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
         NvU8 compressible = 0;
         mp.layout = NvKmsSurfaceMemoryLayoutPitch;
@@ -6064,12 +6824,25 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         mp.size   = want;
         mp.useVideoMemory = NV_TRUE;
         mp.compressible   = &compressible;
-        struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
-        // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
-        // somewhere under the budget, and only these lines can show where.
-        if (!m) { FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
-                        (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
-                        (unsigned long long)fBarLen); break; }
+        return fKms->allocateMemory(fDev, &mp);
+    };
+    bool recoveryTried = false;
+    for (int attempt = 0; attempt < 8 && !mem; attempt++) {
+        struct NvKmsKapiMemory *m = allocateSurface();
+        if (!m) {
+            const SInt64 failures = OSAddAtomic64(1, &gCntVramAllocFailed) + 1;
+            if (!recoveryTried && prezeroReclaimUnderGate(want)) {
+                recoveryTried = true;
+                m = allocateSurface();
+                OSAddAtomic64(1, m ? &gCntVramRetryOk : &gCntVramRetryFailed);
+            }
+            if (failures <= 8 || (failures & 255) == 0)
+                FBLOG("nvAllocVram(%llu): allocateMemory failed #%lld (mapped %lld + parked %lld of %lld budget, BAR1 %llu); %s",
+                      (unsigned long long)want, (long long)failures, (long long)gVramMappedBytes,
+                      (long long)gVramParkedBytes, (long long)budget, (unsigned long long)fBarLen,
+                      m ? "KMS retry allocated" : "unresolved");
+            if (!m) break;
+        }
         void *k = nullptr;
         if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
             // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
@@ -6156,7 +6929,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         // failure lines alone; grants against releases can.
         static volatile SInt32 said = 0;
         if (OSCompareAndSwap(0, 1, &said))
-            FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
+            FBLOG("VRAM grant failed: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
                   "in %d slots, display %lld, budget %lld, BAR1 %llu",
                   (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
                   (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
@@ -6189,11 +6962,11 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
     r->handle = mem; r->kva = kva; r->phys = (unsigned long long)phys;
     r->actualSize = (unsigned long long)want;
-    r->mappedTotal = (unsigned long long)(before + (SInt64)want);
+    r->mappedTotal = (unsigned long long)(OSAddAtomic64(0, &gVramMappedBytes) + gVramParkedBytes);
     fVramGrants++;
     OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
     if (fVramGrantLogged < 16) { fVramGrantLogged++;
-        FBLOG("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
+        FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
               fVramGrants, (unsigned long long)want, kva ? "set" : "null",
               r->mappedTotal, (unsigned long long)budget); }
     return true;
@@ -6270,6 +7043,10 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
                                   vram->allocationCookie, static_cast<NVRMCopyFrameTrace *>(param2));
     }
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
+#if NVRMFB_WAKE_MODE_REMAP
+        __atomic_add_fetch(&gWakeModeGeneration, 1u, __ATOMIC_RELEASE);
+#endif
+        __atomic_add_fetch(&fGpuPowerGeneration, 1u, __ATOMIC_RELEASE);
         invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
         UInt64 s3EdidDeadline = 0;
@@ -6295,7 +7072,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
             if (fPrezeroLock && !OSAddAtomic(0, &fStopping)) {
                 if (prezeroDrain(false)) {
                     IOLockLock(fPrezeroLock);
-                    if (!OSAddAtomic(0, &fStopping) && fPrezeroCount == 0) {
+                    if (!OSAddAtomic(0, &fStopping) && fPrezeroCount == 0 && !wideCountLocked()) {
                         fPrezeroSuspended = false;
                     }
                     IOLockUnlock(fPrezeroLock);
@@ -7020,9 +7797,14 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     if (accepted) fFrontSurf = surf;
     if (accepted && mem && (fHdrEnabled || fTenBitEnabled)) noteHdrFrame();
     fFlipCount++;
-    if (fFlipCount <= 8 || (fFlipCount % 600) == 0)
-        FBLOG("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",
-              fFlipCount, (unsigned)ok, rc, surf ? "set" : "null", mem ? "set" : "null");
+    if (fFlipCount <= 8 || (fFlipCount % 600) == 0) {
+        if (accepted)
+            FBLOGV("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",
+                   fFlipCount, (unsigned)ok, rc, surf ? "set" : "null", mem ? "set" : "null");
+        else
+            FBLOG("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",
+                  fFlipCount, (unsigned)ok, rc, surf ? "set" : "null", mem ? "set" : "null");
+    }
     if (accepted && mem && OSCompareAndSwap(1, 0, &fServerFresh) && (fTransform || fCurTransform) && fConnect.proc) {
         FBLOG("fb%u first WindowServer frame on a rotated head (0x%x): connect change", fIndex, (unsigned)fCurTransform);
         // The family callback may acquire locks held by a presentation caller.
@@ -7192,23 +7974,24 @@ IOReturn NVRMNVDAFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
         return kIOReturnSuccess;
     }
     FBSEL(attribute);
-    if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; FBLOG("getAttribute 'wsrv' -> 1"); return kIOReturnSuccess; }
+    if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; FBLOGV("getAttribute 'wsrv' -> 1"); return kIOReturnSuccess; }
     if (attribute == kIOHardwareCursorAttribute) {
         uintptr_t v = (fCursorEnabled && fCurSurf && fCurKva && !surroundActive() && !fHidden) ? 1 : 0;
         if (value) *value = v;
-        FBLOG("getAttribute '%s' -> %lu (hardware cursor)", _s, (unsigned long)v);
+        FBLOGV("getAttribute '%s' -> %lu (hardware cursor)", _s, (unsigned long)v);
         return kIOReturnSuccess;
     }
     IOReturn r = super::getAttribute(attribute, value);
+    if (!nvfbLogVerbose() && !nvfbTraceAvailable()) return r;
     // WindowServer polls some attributes many times a second ('hdcs', HDCP state: 2,019 of 2,703 framebuffer lines in
     // one report, issue #216), which buried every real error. An attribute is logged again only when its answer changes.
     static struct { IOSelect a; IOReturn r; uintptr_t v; } seen[16];
     static unsigned nseen;
-    const uintptr_t v = value ? *value : 0;
+    const uintptr_t v = (r == kIOReturnSuccess && value) ? *value : 0;
     unsigned i = 0;
     while (i < nseen && seen[i].a != attribute) i++;
     if (i == nseen || seen[i].r != r || seen[i].v != v) {
-        FBLOG("getAttribute '%s' -> 0x%x val %lu", _s, r, (unsigned long)v);
+        FBLOGV("getAttribute '%s' -> 0x%x val %lu", _s, r, (unsigned long)v);
         if (i == nseen && nseen < 16) nseen++;
         if (i < 16) { seen[i].a = attribute; seen[i].r = r; seen[i].v = v; }
     }
@@ -7216,7 +7999,6 @@ IOReturn NVRMNVDAFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
 }
 IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
 {
-    FBSEL(attribute);
     switch (attribute) {
     case kConnectionEnable: case kConnectionCheckEnable:
         if (value) *value = (fDpyLost || fHidden) ? 0 : 1;
@@ -7234,7 +8016,9 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
     case kConnectionColorMode:                 if (value) *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionDisplayFlags:              if (value) *value = 0; return kIOReturnSuccess;
     case kConnectionSupportsHLDDCSense:
-        FBLOG("fb%u getAFC HLDDCSense -> %s (EDID %u B)", fIndex, fEdidSize >= 128 ? "YES" : "no", (unsigned)fEdidSize);
+#ifdef FBLOGV
+        FBLOGV("fb%u getAFC HLDDCSense -> %s (EDID %u B)", fIndex, fEdidSize >= 128 ? "YES" : "no", (unsigned)fEdidSize);
+#endif
         return fEdidSize >= 128 ? kIOReturnSuccess : kIOReturnUnsupported;
     case kConnectionDisplayParameterCount:
         if (!fRotationEnabled) return kIOReturnUnsupported;
@@ -7245,11 +8029,71 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
         return kIOReturnUnsupported;
     default: {
         IOReturn r = super::getAttributeForConnection(connectIndex, attribute, value);
-        FBLOG("getAFC '%s' -> super 0x%x val %lu", _s, r, value ? (unsigned long)*value : 0ul);
+#ifdef FBLOGV
+        FBSEL(attribute);
+        FBLOGV("getAFC '%s' -> super 0x%x val %lu", _s, r, (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
+#endif
         return r;
     }
     }
 }
+bool NVRMNVDAFramebuffer::dpmsAudioSinkReady() const
+{
+    if (gNDpy != 1 || fIndex || fInternal || fDpyLost || fEdidSwapped || fStandby ||
+        !fOwnsHead || fSurActive || fSurBuilding || fSurQuarantined || fSysSlept ||
+        !fAudioCall || !fAudioReady || !fCodecReady || !fAudioValid || !fDisplay ||
+        !nvrm_audio_codec_valid(fAudioCodec, sizeof fAudioCodec) ||
+        fEdidSize < 128 || fEdidSize > sizeof fEdid || fEdidSize != (fEdid[126] + 1u) * 128u)
+        return false;
+    const auto &d = gDpy[0];
+    const NvU8 header[] = {0, 255, 255, 255, 255, 255, 255, 0};
+    if (!d.connected || d.internal || d.mst || d.handle != fDisplay || d.connector != fConnector ||
+        (d.hdaConnectorType != 0x400 && d.hdaConnectorType != 0x800) ||
+        d.edidSize != fEdidSize || memcmp(fEdid, header, sizeof header) ||
+        memcmp(fEdid, d.edid, fEdidSize)) return false;
+    for (unsigned i = 0; i < fEdidSize; i += 128) {
+        unsigned sum = 0;
+        for (unsigned j = 0; j < 128; ++j) sum += fEdid[i + j];
+        if (sum & 255u) return false;
+    }
+    return true;
+}
+
+void NVRMNVDAFramebuffer::snapshotDpmsAudio()
+{
+    auto &s = fDpmsAudio;
+    s.armed = false;
+    uint32_t opt = 0;
+    const bool specified = PE_parse_boot_argn("nvfbwakeaudio", &opt, sizeof opt);
+    if (specified ? opt != 1 : NVRMFB_DPMS_AUDIO_DEFAULT != 1) return;
+    // Snapshot event serials before reading cached state. A real connection
+    // event still schedules hotplug work even if it races the final comparison.
+    s.gpuGeneration = __atomic_load_n(&fGpuPowerGeneration, __ATOMIC_ACQUIRE);
+    s.hpdGeneration = __atomic_load_n(&gDpmsHpdGeneration, __ATOMIC_ACQUIRE);
+    if (!dpmsAudioSinkReady()) return;
+    s.sinkGeneration = __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_ACQUIRE);
+    s.audioGeneration = fAudioGeneration;
+    s.display = fDisplay;
+    s.connector = fConnector;
+    s.type = gDpy[0].hdaConnectorType;
+    s.size = fEdidSize;
+    nvu_copy(s.edid, fEdid, s.size);
+    nvu_copy(s.codec, fAudioCodec, sizeof s.codec);
+    s.armed = true;
+}
+
+bool NVRMNVDAFramebuffer::sameDpmsAudio() const
+{
+    const auto &s = fDpmsAudio;
+    return s.armed && dpmsAudioSinkReady() && s.display == fDisplay && s.connector == fConnector &&
+        s.type == gDpy[0].hdaConnectorType && s.size == fEdidSize &&
+        !memcmp(s.edid, fEdid, s.size) && !memcmp(s.codec, fAudioCodec, sizeof s.codec) &&
+        s.audioGeneration == fAudioGeneration &&
+        s.hpdGeneration == __atomic_load_n(&gDpmsHpdGeneration, __ATOMIC_ACQUIRE) &&
+        s.sinkGeneration == __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_ACQUIRE) &&
+        s.gpuGeneration == __atomic_load_n(&fGpuPowerGeneration, __ATOMIC_ACQUIRE);
+}
+
 // Display sleep turns the head off through NVKMS and wake commits the mode and the front surface again, as NVIDIA's
 // Linux driver does for DPMS. WAS: both were only logged, so a sleeping display kept showing its last frame, frozen,
 // and never went to standby (issue #90). -nvrmnodpms restores the old behaviour.
@@ -7294,19 +8138,55 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
         }
         const bool ok = reflip();
         // A rejected wake must remain retryable on the next power request.
-        if (ok) { fHeadSlept = false; fWakeRetries = 0; publishDisplayAudioProperties(); }
+        if (ok) {
+            fHeadSlept = false;
+            fWakeRetries = 0;
+            fCurShownKnown = false;   // the wake modeset named no cursor
+            if (fCurSleepPending) {
+                fCurSleepPending = false;
+                if (fCursorCall && fCurSurf && fCurStateLock && fModeSet &&
+                    !fDpyLost && !surroundActive())
+                    scheduleCall(fCursorCall, 0);
+            }
+            const bool refresh = sameDpmsAudio();
+            fDpmsAudio.armed = false;
+            if (refresh) {
+                FBLOG("fb%u DPMS: unchanged sink, rechecking audio association in place", fIndex);
+                refreshDisplayAudioProperties();
+            } else publishDisplayAudioProperties();
+        }
+#if NVRMFB_WAKE_MODE_REMAP
+        if (ok && dpms && !fSysSlept && __atomic_load_n(&fWakeModeSink, __ATOMIC_RELAXED)) {
+            uint64_t until = 0;
+            clock_interval_to_deadline(5, kSecondScale, &until);
+            __atomic_store_n(&fWakeModeDeadline, until, __ATOMIC_RELEASE);
+        }
+#endif
         FBLOG("display wake: head %u mode and surface committed again -> %s (rc %d)", fHead, ok ? "ok" : "FAILED", fReflipRc);
         return ok;
     }
     if (!dpms || !fModeSet || !fSurf || fHeadSlept) return true;
+#if NVRMFB_WAKE_MODE_REMAP
+    __atomic_store_n(&fWakeModeDeadline, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&fWakeModeSink, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&fWakeModeGeneration, __atomic_load_n(&gWakeModeGeneration, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+    const UInt32 sinkBeforeOff = __atomic_load_n(&fDdcSinkGeneration, __ATOMIC_RELAXED);
+#endif
+    fDpmsAudio.armed = false;
     if (!rmGpuReady()) {   // NVRM already put the GPU in standby, and NVKMS turned every head off with it
         fHeadSlept = true;
         removeProperty("NVRMLastModeLinkBpc");
         FBLOG("display sleep: GPU already in standby - NVKMS turned head %u off", fHead);
         return true;
     }
+    snapshotDpmsAudio();
     const bool ok = headOff();
     if (ok) { fHeadSlept = true; removeProperty("NVRMLastModeLinkBpc"); }
+    else fDpmsAudio.armed = false;
+#if NVRMFB_WAKE_MODE_REMAP
+    if (ok && !fSysSlept && !fDpyLost && !fEdidSwapped && fEdidSize >= 128)
+        __atomic_store_n(&fWakeModeSink, sinkBeforeOff, __ATOMIC_RELAXED);
+#endif
     FBLOG("display sleep: head %u off -> %s", fHead, ok ? "ok (monitor goes to standby)" : "FAILED (last frame stays)");
     return ok;
 }
@@ -7342,10 +8222,10 @@ IOReturn NVRMNVDAFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
     if (attribute == kIOFBVariableRefreshRate) return setVrr(value != 0);
     char c[5] = { (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, 0 };
     if (attribute == kIOWindowServerActiveAttribute) {
-        FBLOG("setAttribute 'wsrv' %lu -> success", (unsigned long)value);
+        FBLOGV("setAttribute 'wsrv' %lu -> success", (unsigned long)value);
         return kIOReturnSuccess; }
     if (attribute == kIOPowerAttribute) {
-        FBLOG("setAttribute POWER '%s' -> %lu", c, (unsigned long)value);
+        FBLOGV("setAttribute POWER '%s' -> %lu", c, (unsigned long)value);
         if (value) {
             IOReturn r = super::setAttribute(attribute, value);
             handleEvent(kIOFBNotifyDidPowerOn);
@@ -7356,7 +8236,7 @@ IOReturn NVRMNVDAFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
         return (r == kIOReturnUnsupported) ? kIOReturnSuccess : r;
     }
     IOReturn r = super::setAttribute(attribute, value);
-    FBLOG("setAttribute '%s' value %lu -> 0x%x", c, (unsigned long)value, r);
+    FBLOGV("setAttribute '%s' value %lu -> 0x%x", c, (unsigned long)value, r);
     return r;
 }
 // What IOGraphics does when a framebuffer powers on after system sleep (IOFBController::computeState, then
@@ -7456,7 +8336,7 @@ IOReturn NVRMNVDAFramebuffer::setAttributeForConnection(IOIndex connectIndex, IO
     publishRotatedSizes(false);
     // Head power follows setPowerState only, the one path that has shipped; a second path here was new on every monitor
     // with no report asking for it, and its errors were new to callers that always got success (1.15 review).
-    if (attribute == kConnectionPower) { FBLOG("setAFC '%s' POWER %lu -> success", _s, (unsigned long)value); return kIOReturnSuccess; }
+    if (attribute == kConnectionPower) { FBLOGV("setAFC '%s' POWER %lu -> success", _s, (unsigned long)value); return kIOReturnSuccess; }
     switch (attribute) {
     case kConnectionColorModesSupported:
     case kConnectionColorDepthsSupported:
@@ -7465,12 +8345,12 @@ IOReturn NVRMNVDAFramebuffer::setAttributeForConnection(IOIndex connectIndex, IO
     case kConnectionColorMode:
     case kConnectionDisplayFlags:
     case kConnectionFlags:
-        FBLOG("setAFC '%s' value %lu -> ACCEPTED", _s, (unsigned long)value);
+        FBLOGV("setAFC '%s' value %lu -> ACCEPTED", _s, (unsigned long)value);
         return kIOReturnSuccess;
     default: break;
     }
     IOReturn r = super::setAttributeForConnection(connectIndex, attribute, value);
-    FBLOG("setAFC '%s' value %lu -> 0x%x", _s, (unsigned long)value, r);
+    FBLOGV("setAFC '%s' value %lu -> 0x%x", _s, (unsigned long)value, r);
     return r;
 }
 // ---- DDC/CI ----------------------------------------------------------------------------------------------------
@@ -8096,7 +8976,18 @@ IOReturn NVRMNVDAFramebuffer::registerForInterruptType(IOSelect type, IOFBInterr
 {
     char t[5] = { (char)(type >> 24), (char)(type >> 16), (char)(type >> 8), (char)type, 0 };
     if (type == kIOFBVBLInterruptType) {
+#if defined(NVRMFB_VBL_REQUESTS)
+        {
+            NvrmVblLock guard(fFlipCacheLock);
+            fVblEnabled = proc != nullptr;
+            fHwVblArmed = false;
+            fVbl = { proc, target, ref };
+        }
+        if (interruptRef) *interruptRef = &fVbl;
+        fVblReg++;
+#else
         fVbl = { proc, target, ref }; if (interruptRef) *interruptRef = &fVbl; fVblReg++;
+#endif
         FBLOG("registerForInterruptType '%s' -> VBL REGISTERED (proc %s)", t, proc ? "set" : "null");
         return kIOReturnSuccess;
     }

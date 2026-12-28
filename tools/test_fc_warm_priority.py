@@ -67,7 +67,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         [records appendFormat:@"%@ %@\n",hex,[key base64EncodedStringWithOptions:0]];
     }
     assert([records writeToFile:nvmtl_fcwarm_records_path() atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
-    nvmtl_fcwarm_kick(@"stub AIR",ad,[cacheDir stringByAppendingPathComponent:@"0.spv"]);
+    nvmtl_fcwarm_kick(@"stub AIR",ad,[cacheDir stringByAppendingPathComponent:@"0.spv"],YES);
     for(unsigned i=0;i<2;i++) assert(!dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
     os_unfair_lock_lock(&gFcWarmLock);
     assert(gFcWarmWorkers==2 && gFcWarmPending.count>0 && gFcWarmPending.count<=NVMTL_FCWARM_MAX_QUEUED);
@@ -76,13 +76,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     for(NVMTLFcWarmJob *j in gFcWarmInFlight.allValues) if(j->started) {running=j;break;}
     assert(queued && running); os_unfair_lock_unlock(&gFcWarmLock);
     uint64_t start=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    assert(!nvmtl_fcwarm_join(queued->path));
+    assert(!nvmtl_fcwarm_join(queued->path,dispatch_time(DISPATCH_TIME_NOW,(int64_t)NVMTL_FCWARM_JOIN_MS*NSEC_PER_MSEC)));
     assert((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-start)/1e6<100);
     os_unfair_lock_lock(&gFcWarmLock);
     assert(!gFcWarmInFlight[queued->path] && ![gFcWarmPending containsObject:queued]);
     os_unfair_lock_unlock(&gFcWarmLock);
     start=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    assert(!nvmtl_fcwarm_join(running->path));
+    assert(!nvmtl_fcwarm_join(running->path,dispatch_time(DISPATCH_TIME_NOW,(int64_t)NVMTL_FCWARM_JOIN_MS*NSEC_PER_MSEC)));
     double waited=(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-start)/1e6;
     assert(waited<100); // still returns while BOTH compiler slots remain blocked
     for(unsigned i=0;i<NVMTL_FCWARM_MAX_QUEUED+NVMTL_FCWARM_WORKERS;i++) dispatch_semaphore_signal(releaseCompiler);

@@ -47,7 +47,15 @@ struct NvKmsKapiDisplayModeTimings{
  };
 struct NvKmsKapiDisplayMode{NvKmsKapiDisplayModeTimings timings;};
 struct Kms{bool allowed=true;bool validateDisplayMode(void *,unsigned,NvKmsKapiDisplayMode *){return allowed;}};
+struct NVRMBoundedGate {
+    explicit NVRMBoundedGate(unsigned) {}
+    template<class Head> IOReturn acquire(Head current) { return current(); }
+};
+constexpr unsigned kModeChangeGateMs = 2000;
 struct NVRMNVDAFramebuffer{
+ NvrmScalerLimits fScalerLimits{}; NvU64 fMemBytes=256ull<<20;
+    int fStopping = 0;
+    const IOReturn &primaryGate() const { static const IOReturn status = kIOReturnSuccess; return status; }
  bool fRotationEnabled=true,fModeSet=true,fBootInDT=false;unsigned fIndex=0,fNDT=0,fValidateCalls=0,fValidateOk=0,fEdidHits=0;
  bool fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
  bool fTenBitEnabled=false,fDviModeValidation=false,fSdrRgbLimited=false;
@@ -84,8 +92,9 @@ struct NVRMNVDAFramebuffer{
  void refreshDisplayAudioProperties(){++audioRefreshes;}
  bool edidModeFor(const IODetailedTimingInformationV2 *,NvKmsKapiDisplayMode *){return false;}
  bool applyMode(){return true;}
- IOReturn switchMode(IODisplayModeID id,const NvKmsKapiDisplayMode &mode,NvU32 w,NvU32 h,UInt32 transform,bool hdr,bool,IOIndex depth){
+ IOReturn switchMode(IODisplayModeID id,const NvKmsKapiDisplayMode &mode,NvU32 w,NvU32 h,UInt32 transform,bool hdr,bool,IOIndex depth,const IODetailedTimingInformationV2 *timing=nullptr){
   fHdrActive=hdr;fModeDepth=depth;
+  fCurDT=timing?*timing:IODetailedTimingInformationV2{};
   ++switches;fCurId=id;fMode=mode;fW=w;fH=h;fRasterW=mode.timings.hVisible;fRasterH=mode.timings.vVisible;fCurTransform=transform;return 0;
  }
 };

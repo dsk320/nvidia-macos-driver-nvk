@@ -21,10 +21,20 @@ def extract(text, marker):
 
 scan = extract(eld, 'static inline void nvrm_scan_cea(')
 connector = extract(fb, 'static NvU32 nvrmHdaConnectorType(')
-publish = extract(fb, 'void NVRMNVDAFramebuffer::publishDisplayAudioProperties()')
+auto_audio = (root / 'kexts/NVRMFB/fb/nvrm-audio-auto.inc').read_text(encoding='utf-8')
+assert '#include "nvrm-audio-auto.inc"' in fb
+publish = extract(fb, 'void NVRMNVDAFramebuffer::publishDisplayAudioPropertiesNow()')
+orig = extract(auto_audio, 'void NVRMNVDAFramebuffer::publishDisplayAudioProperties()')
+refresh = extract(auto_audio, 'void NVRMNVDAFramebuffer::refreshDisplayAudioProperties()')
+fire = extract(auto_audio, 'void NVRMNVDAFramebuffer::audioFire(')
+assert 'clearDisplayAudioProperties();' in orig
+assert 'clearDisplayAudioProperties();' not in refresh and '++fAudioGeneration;' in refresh
+assert 'me->publishDisplayAudioPropertiesNow();' in fire
+assert 'notify = changed;' in fire and 'if (notify) me->notifyConnectionChanged(0);' in fire
 clear = extract(fb, 'void NVRMNVDAFramebuffer::clearDisplayAudioProperties()')
-assert 'NVRMFBDisplayAudioCodecInfo' in publish
-assert '{ 0x00, 0x01, 0x04, 0x00 }' in publish   # the default when no mapping is configured
+assert 'NVRMFBDisplayAudioCodecInfo' in fire
+assert 'uint8_t chosen[4] = {};' in fire
+assert 'chosen[1] = 1; chosen[2] = 4; source = "fallback-04";' in fire
 assert 'if (!cea.has_audio || !connectorType || !hasPairing)' in publish
 assert 'for (size_t e = 1; e <= edid[126]; e++)' in scan
 assert all(f'"{key}"' in publish for key in ('connector-type', 'port-number', 'av-signal-type', 'audio-codec-info', 'IODisplayEDID'))

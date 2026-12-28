@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 pub const SLOTS: u32 = 32;
 pub const SLOT_BYTES: u32 = 16;
-pub const INLINE_OFFSET: u32 = crate::table_ubo::TABLE_ENTRIES * 8;
+pub const INLINE_OFFSET: u32 = crate::table_ubo::G2_TABLE_ENTRIES * 8;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 fn lit(o: &Operand) -> Option<u32> { if let Operand::LiteralBit32(v) = o { Some(*v) } else { None } }
@@ -246,7 +246,7 @@ OpFunctionEnd
 "#;
     fn lowered_g1() -> Vec<u8> {
         let b = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).assemble(K, Default::default()).unwrap().as_bytes().to_vec();
-        crate::table_ubo::convert(&lower(&b).unwrap()).unwrap()
+        crate::table_ubo::convert_g2(&lower(&b).unwrap()).unwrap()
     }
     fn validate_scalar(b: &[u8]) {
         let w: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
