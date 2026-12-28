@@ -69,7 +69,7 @@ If the desktop cannot start:
    `nvram "7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-remove=1"`, then reboot.
 2. Run `sudo ./uninstall.sh` from the extracted `pkgroot`.
 3. Before rebooting again, clear the flag with
-   `nvram -d "7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-remove=1"`.
+   `nvram -d "7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-remove"`.
 4. Reinstall the previous working driver package.
 
 Optional HD Audio on Tahoe defaults to **No**, separately from the Intel panel.

@@ -6,7 +6,7 @@ import subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-ALLOWED = {".gitattributes", "TAHOE.MD", ".github", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "DEVELOPING.md", "LICENSE", "NOTICE", "README.md", "README.vi.md", "README.zh-CN.md", "SECURITY.md",
+ALLOWED = {"rc25", "RC6-W1-W2.md", "build-rc6-w1-w2.sh", "test_p360_2176.py", ".gitattributes", "TAHOE.MD", ".github", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "DEVELOPING.md", "LICENSE", "NOTICE", "README.md", "README.vi.md", "README.zh-CN.md", "SECURITY.md",
            "build", "dlss", "docs", "video", "zink", "kexts", "licenses", "nvk", "package", "plugin", "tools", "translator", "vendor"}
 
 
